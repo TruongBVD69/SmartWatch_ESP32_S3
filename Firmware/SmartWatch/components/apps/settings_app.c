@@ -14,6 +14,7 @@
 #include "storage_manager.h"
 #include "time_service.h"
 #include "ui_Settings.h"
+#include "ui_sound.h"
 #include "ui_manager.h"
 #include "ui_theme.h"
 #include "ui_squareline.h"
@@ -171,6 +172,7 @@ static void settings_style_back_button(void)
 {
     lv_obj_set_size(back_button, 84, 36);
     lv_obj_align(back_button, LV_ALIGN_TOP_LEFT, SETTINGS_SIDE_PADDING, 10);
+    lv_obj_remove_flag(back_button, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_radius(back_button, 18, 0);
     lv_obj_set_style_bg_color(back_button, lv_color_hex(0x151B24), 0);
     lv_obj_set_style_bg_opa(back_button, LV_OPA_90, 0);
@@ -233,6 +235,7 @@ static lv_obj_t *settings_create_item(lv_obj_t *parent, const settings_item_t *i
     lv_obj_t *button = lv_button_create(parent);
     lv_obj_set_width(button, lv_pct(100));
     lv_obj_set_height(button, SETTINGS_ITEM_HEIGHT);
+    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_radius(button, SETTINGS_ITEM_RADIUS, 0);
     lv_obj_set_style_bg_color(button, lv_color_hex(0x151B24), 0);
     lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
@@ -334,6 +337,7 @@ static void settings_open_page(lv_event_t *event)
         return;
     }
 
+    ui_sound_try_play_tap();
     switch (item->target_page) {
     case SETTINGS_DISPLAY: settings_show_display(); break;
     case SETTINGS_SOUND: settings_show_sound(); break;
@@ -559,6 +563,7 @@ static void settings_action_event(lv_event_t *event)
     if (item == NULL) {
         return;
     }
+    ui_sound_try_play_tap();
     ESP_LOGI(TAG, "Selected item: %s", item->title);
     settings_handle_action(item->action);
 }
@@ -792,6 +797,7 @@ static void settings_show_about(void)
 static void settings_back_event(lv_event_t *event)
 {
     (void)event;
+    ui_sound_try_play_tap();
     if (current_page == SETTINGS_MAIN) {
         esp_err_t err = app_manager_back();
         if (err != ESP_OK) {

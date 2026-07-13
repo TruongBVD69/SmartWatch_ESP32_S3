@@ -8,7 +8,7 @@
     "board/esp32s3-builtin.cfg"
   ],
   "idf.port": "/dev/ttyACM0",
-  "idf.currentSetup": "/home/truongbvd111/.espressif/v6.0.1/esp-idf",
+  "idf.currentSetup": "C:\\esp\\v6.0.2\\esp-idf",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32s3"
   },
@@ -18,5 +18,6 @@
     "--query-driver=**",
     "--compile-commands-dir=/home/truongbvd111/work/Git/SmartWatch_ESP32_S3/Firmware/SmartWatch/build"
   ],
-  "idf.flashType": "UART"
+  "idf.flashType": "UART",
+  "idf.portWin": "COM3"
 }

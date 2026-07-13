@@ -213,7 +213,6 @@ static void configure_launcher(void)
 
     lv_obj_add_flag(ui_Launcher, LV_OBJ_FLAG_CLICKABLE);
     attach_swipe_handler(ui_Launcher, &launcher_swipe_ctx);
-    create_launcher_swipe_layer(ui_Launcher);
     create_page_indicator(ui_Launcher, true);
     launcher_screen_configured = true;
 }

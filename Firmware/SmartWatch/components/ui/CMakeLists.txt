@@ -31,5 +31,5 @@ idf_component_register(
         "squareline"
         "squareline/screens"
         "squareline/components"
-    REQUIRES platform kernel
+    REQUIRES platform kernel services
 )
