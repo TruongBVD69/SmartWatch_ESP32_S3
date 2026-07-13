@@ -1,6 +1,7 @@
 #include "ui_manager.h"
 
 #include "platform_display.h"
+#include "screen_manager.h"
 #include "ui_squareline.h"
 #include "ui_theme.h"
 
@@ -11,6 +12,31 @@ esp_err_t ui_init(void)
     ui_theme_init();
     esp_err_t err = ui_squareline_init();
     platform_display_unlock();
+    return err;
+}
+
+esp_err_t ui_manager_show_boot_screen(const char *text, uint32_t fade_in_ms)
+{
+    lv_display_t *display = NULL;
+
+    if (!platform_display_is_ready()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!platform_display_lock(1000)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    display = platform_display_get();
+    esp_err_t err = ui_squareline_show_boot(text, fade_in_ms);
+    if (err == ESP_OK) {
+        /* Flush the first boot frame before exposing the panel to the user. */
+        lv_refr_now(display);
+    }
+    platform_display_unlock();
+    if (err == ESP_OK) {
+        /* Turn the panel on only after the boot screen is already loaded. */
+        platform_display_set_brightness(100);
+        platform_display_set_backlight(true);
+    }
     return err;
 }
 

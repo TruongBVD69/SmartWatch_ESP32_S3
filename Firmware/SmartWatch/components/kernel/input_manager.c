@@ -9,7 +9,9 @@
 #include "platform_input.h"
 #include "session_manager.h"
 
-static const char *TAG = "input";
+enum {
+    SMARTWATCH_CORE_SYSTEM = 0,
+};
 
 static void route_input(const platform_input_event_t *input)
 {
@@ -63,6 +65,7 @@ static void input_task(void *arg)
 
 esp_err_t input_manager_init(void)
 {
-    return xTaskCreate(input_task, "input_manager", 3072, NULL, 5, NULL) == pdPASS
+    return xTaskCreatePinnedToCore(input_task, "input_manager", 3072, NULL, 5, NULL,
+                                   SMARTWATCH_CORE_SYSTEM) == pdPASS
                ? ESP_OK : ESP_ERR_NO_MEM;
 }

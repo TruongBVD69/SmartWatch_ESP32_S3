@@ -71,7 +71,8 @@ static const co5300_lcd_init_cmd_t lcd_init_cmds[] = {
     {0x2A, (uint8_t[]){0x00, 0x16, 0x01, 0xAF}, 4, 0},
     {0x2B, (uint8_t[]){0x00, 0x00, 0x01, 0xF5}, 4, 0},
     {0x29, (uint8_t[]){0x00}, 0, 10},
-    {0x51, (uint8_t[]){0xFF}, 1, 0},
+    /* Keep panel brightness at 0 during the vendor init sequence. */
+    {0x51, (uint8_t[]){0x00}, 1, 0},
 };
 
 #define BSP_I2S_DUPLEX_MONO_CFG(_sample_rate)                                                         \
@@ -413,22 +414,30 @@ esp_err_t bsp_audio_deinit(void)
         i2s_rx_data_if = NULL;
     }
     if (i2s_tx_chan) {
-        if (i2s_tx_enabled) {
-            i2s_channel_disable(i2s_tx_chan);
-            i2s_tx_enabled = false;
+        esp_err_t err = i2s_channel_disable(i2s_tx_chan);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "TX channel disable failed during deinit: %s", esp_err_to_name(err));
         }
+        i2s_tx_enabled = false;
         i2s_del_channel(i2s_tx_chan);
         i2s_tx_chan = NULL;
     }
     if (i2s_rx_chan) {
-        if (i2s_rx_enabled) {
-            i2s_channel_disable(i2s_rx_chan);
-            i2s_rx_enabled = false;
+        esp_err_t err = i2s_channel_disable(i2s_rx_chan);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "RX channel disable failed during deinit: %s", esp_err_to_name(err));
         }
+        i2s_rx_enabled = false;
         i2s_del_channel(i2s_rx_chan);
         i2s_rx_chan = NULL;
     }
     return ESP_OK;
+}
+
+void bsp_audio_set_channel_state(bool tx_enabled, bool rx_enabled)
+{
+    i2s_tx_enabled = tx_enabled;
+    i2s_rx_enabled = rx_enabled;
 }
 
 #define LCD_CMD_BITS (8)
@@ -439,7 +448,8 @@ esp_err_t bsp_audio_deinit(void)
 
 esp_err_t bsp_display_brightness_init(void)
 {
-    bsp_display_brightness_set(100);
+    /* Keep panel dark until the application has a first frame ready. */
+    bsp_display_brightness_set(0);
     return ESP_OK;
 }
 
@@ -595,7 +605,7 @@ esp_err_t bsp_touch_new(const bsp_touch_config_t *config, esp_lcd_touch_handle_t
     };
     esp_lcd_panel_io_handle_t tp_io_handle = NULL;
     esp_lcd_panel_io_i2c_config_t tp_io_config = ESP_LCD_TOUCH_IO_I2C_FT3168_CONFIG();
-    tp_io_config.scl_speed_hz = CONFIG_BSP_I2C_CLK_SPEED_HZ;
+    tp_io_config.scl_speed_hz = 100000;
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(i2c_handle, &tp_io_config, &tp_io_handle), TAG, "");
     return esp_lcd_touch_new_i2c_ft3168(tp_io_handle, &tp_cfg, ret_touch);
 }
@@ -661,8 +671,11 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
 
 static lv_indev_t *bsp_display_indev_init(lv_display_t *disp)
 {
-    BSP_ERROR_CHECK_RETURN_NULL(bsp_touch_new(NULL, &tp));
-    assert(tp);
+    esp_err_t err = bsp_touch_new(NULL, &tp);
+    if (err != ESP_OK || tp == NULL) {
+        ESP_LOGW(TAG, "Touch init failed, continuing without touch: %s", esp_err_to_name(err));
+        return NULL;
+    }
 
     /* Add touch input (for selected screen) */
     const lvgl_port_touch_cfg_t touch_cfg = {
@@ -700,7 +713,10 @@ lv_display_t *bsp_display_start_with_config(const bsp_display_cfg_t *cfg)
 
     BSP_NULL_CHECK(disp = bsp_display_lcd_init(cfg), NULL);
 
-    BSP_NULL_CHECK(disp_indev = bsp_display_indev_init(disp), NULL);
+    disp_indev = bsp_display_indev_init(disp);
+    if (disp_indev == NULL) {
+        ESP_LOGW(TAG, "Display started without touch input");
+    }
 
     BSP_ERROR_CHECK_RETURN_NULL(bsp_display_brightness_init());
 

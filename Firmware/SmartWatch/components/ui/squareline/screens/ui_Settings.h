@@ -14,6 +14,7 @@ extern "C" {
 extern void ui_Settings_screen_init(void);
 extern void ui_Settings_screen_destroy(void);
 extern lv_obj_t * ui_Settings;
+extern lv_obj_t * ui_Label7;
 // CUSTOM VARIABLES
 extern lv_obj_t * uic_Settings;
 

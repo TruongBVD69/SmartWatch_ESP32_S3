@@ -7,4 +7,5 @@ idf_component_register(
         "diagnostics_app.c"
     INCLUDE_DIRS "include"
     REQUIRES kernel services ui
+    PRIV_REQUIRES esp_app_format esp_hw_support
 )

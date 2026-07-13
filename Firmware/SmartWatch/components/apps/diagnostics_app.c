@@ -30,6 +30,9 @@ static lv_obj_t *audio_button;
 static lv_obj_t *refresh_button;
 static TaskHandle_t diagnostics_task_handle;
 static uint32_t diagnostics_run_id;
+enum {
+    SMARTWATCH_CORE_WORKER = 1,
+};
 
 typedef struct {
     bool touch_seen;
@@ -244,7 +247,9 @@ static void diagnostics_run_audio(lv_event_t *event)
     lv_obj_add_state(refresh_button, LV_STATE_DISABLED);
     lv_label_set_text(status_label, "Running audio diagnostics...\n");
     ui_manager_unlock();
-    xTaskCreate(audio_test_task, "diag_audio", 6144, (void *)(uintptr_t)diagnostics_run_id, 4, NULL);
+    xTaskCreatePinnedToCore(audio_test_task, "diag_audio", 6144,
+                            (void *)(uintptr_t)diagnostics_run_id, 4, NULL,
+                            SMARTWATCH_CORE_WORKER);
 }
 
 static size_t append_history(char *buffer, size_t used, size_t capacity)
@@ -273,9 +278,9 @@ static void diagnostics_refresh(lv_event_t *event)
     }
 
     diagnostics_set_text("Running diagnostics...\n");
-    if (xTaskCreate(diagnostics_task, "diagnostics", 6144,
-                    (void *)(uintptr_t)diagnostics_run_id, 4,
-                    &diagnostics_task_handle) != pdPASS) {
+    if (xTaskCreatePinnedToCore(diagnostics_task, "diagnostics", 6144,
+                                (void *)(uintptr_t)diagnostics_run_id, 4,
+                                &diagnostics_task_handle, SMARTWATCH_CORE_WORKER) != pdPASS) {
         diagnostics_task_handle = NULL;
         diagnostics_set_text("Failed to start diagnostics task.\n");
     }

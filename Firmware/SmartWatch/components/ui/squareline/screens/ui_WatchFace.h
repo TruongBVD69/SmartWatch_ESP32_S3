@@ -14,9 +14,21 @@ extern "C" {
 extern void ui_WatchFace_screen_init(void);
 extern void ui_WatchFace_screen_destroy(void);
 extern lv_obj_t * ui_WatchFace;
-extern lv_obj_t * ui_labeltime;
-extern lv_obj_t * ui_labeldate;
+extern lv_obj_t * ui_battery;
+extern lv_obj_t * ui_flash;
 extern lv_obj_t * ui_labelbattery;
+extern lv_obj_t * ui_date_group;
+extern lv_obj_t * ui_day;
+extern lv_obj_t * ui_month;
+extern lv_obj_t * ui_year;
+extern lv_obj_t * ui_hour_group;
+extern lv_obj_t * ui_label_hour_1;
+extern lv_obj_t * ui_label_hour_2;
+extern lv_obj_t * ui_label_min;
+extern lv_obj_t * ui_stepgroup;
+extern lv_obj_t * ui_weather_group_1;
+extern lv_obj_t * ui_degree_1;
+extern lv_obj_t * ui_cloud_fog_1;
 // CUSTOM VARIABLES
 extern lv_obj_t * uic_WatchFace;
 

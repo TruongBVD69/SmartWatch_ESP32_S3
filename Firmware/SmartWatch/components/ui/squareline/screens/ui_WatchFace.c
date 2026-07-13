@@ -7,9 +7,21 @@
 
 lv_obj_t * uic_WatchFace;
 lv_obj_t * ui_WatchFace = NULL;
-lv_obj_t * ui_labeltime = NULL;
-lv_obj_t * ui_labeldate = NULL;
+lv_obj_t * ui_battery = NULL;
+lv_obj_t * ui_flash = NULL;
 lv_obj_t * ui_labelbattery = NULL;
+lv_obj_t * ui_date_group = NULL;
+lv_obj_t * ui_day = NULL;
+lv_obj_t * ui_month = NULL;
+lv_obj_t * ui_year = NULL;
+lv_obj_t * ui_hour_group = NULL;
+lv_obj_t * ui_label_hour_1 = NULL;
+lv_obj_t * ui_label_hour_2 = NULL;
+lv_obj_t * ui_label_min = NULL;
+lv_obj_t * ui_stepgroup = NULL;
+lv_obj_t * ui_weather_group_1 = NULL;
+lv_obj_t * ui_degree_1 = NULL;
+lv_obj_t * ui_cloud_fog_1 = NULL;
 // event funtions
 
 // build funtions
@@ -18,30 +30,188 @@ void ui_WatchFace_screen_init(void)
 {
     ui_WatchFace = lv_obj_create(NULL);
     lv_obj_remove_flag(ui_WatchFace, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
+    lv_obj_set_style_bg_color(ui_WatchFace, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_opa(ui_WatchFace, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_grad_color(ui_WatchFace, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
 
-    ui_labeltime = lv_label_create(ui_WatchFace);
-    lv_obj_set_width(ui_labeltime, LV_SIZE_CONTENT);   /// 1
-    lv_obj_set_height(ui_labeltime, LV_SIZE_CONTENT);    /// 1
-    lv_obj_set_x(ui_labeltime, 0);
-    lv_obj_set_y(ui_labeltime, -185);
-    lv_obj_set_align(ui_labeltime, LV_ALIGN_CENTER);
-    lv_label_set_text(ui_labeltime, "09:30");
+    ui_battery = lv_obj_create(ui_WatchFace);
+    lv_obj_set_width(ui_battery, 65);
+    lv_obj_set_height(ui_battery, 30);
+    lv_obj_set_x(ui_battery, 134);
+    lv_obj_set_y(ui_battery, -202);
+    lv_obj_set_align(ui_battery, LV_ALIGN_CENTER);
+    lv_obj_remove_flag(ui_battery, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
+    lv_obj_set_style_bg_color(ui_battery, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_opa(ui_battery, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_color(ui_battery, lv_color_hex(0x03F312), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_opa(ui_battery, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
 
-    ui_labeldate = lv_label_create(ui_WatchFace);
-    lv_obj_set_width(ui_labeldate, LV_SIZE_CONTENT);   /// 30
-    lv_obj_set_height(ui_labeldate, LV_SIZE_CONTENT);    /// 5
-    lv_obj_set_x(ui_labeldate, 0);
-    lv_obj_set_y(ui_labeldate, -153);
-    lv_obj_set_align(ui_labeldate, LV_ALIGN_CENTER);
-    lv_label_set_text(ui_labeldate, "MON 29 JUL");
+    ui_flash = lv_image_create(ui_battery);
+    lv_image_set_src(ui_flash, &ui_img_flash_png);
+    lv_obj_set_width(ui_flash, LV_SIZE_CONTENT);   /// 13
+    lv_obj_set_height(ui_flash, LV_SIZE_CONTENT);    /// 18
+    lv_obj_set_x(ui_flash, -12);
+    lv_obj_set_y(ui_flash, 0);
+    lv_obj_set_align(ui_flash, LV_ALIGN_LEFT_MID);
+    lv_obj_add_flag(ui_flash, LV_OBJ_FLAG_CLICKABLE);     /// Flags
+    lv_obj_remove_flag(ui_flash, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
 
-    ui_labelbattery = lv_label_create(ui_WatchFace);
+    ui_labelbattery = lv_label_create(ui_battery);
     lv_obj_set_width(ui_labelbattery, LV_SIZE_CONTENT);   /// 1
     lv_obj_set_height(ui_labelbattery, LV_SIZE_CONTENT);    /// 1
-    lv_obj_set_x(ui_labelbattery, 156);
-    lv_obj_set_y(ui_labelbattery, -222);
-    lv_obj_set_align(ui_labelbattery, LV_ALIGN_CENTER);
+    lv_obj_set_x(ui_labelbattery, 14);
+    lv_obj_set_y(ui_labelbattery, 0);
+    lv_obj_set_align(ui_labelbattery, LV_ALIGN_RIGHT_MID);
     lv_label_set_text(ui_labelbattery, "82%");
+    lv_obj_set_style_text_color(ui_labelbattery, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_labelbattery, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_date_group = lv_obj_create(ui_WatchFace);
+    lv_obj_set_width(ui_date_group, 80);
+    lv_obj_set_height(ui_date_group, 82);
+    lv_obj_set_x(ui_date_group, 53);
+    lv_obj_set_y(ui_date_group, -178);
+    lv_obj_set_align(ui_date_group, LV_ALIGN_CENTER);
+    lv_obj_remove_flag(ui_date_group, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
+    lv_obj_set_style_bg_color(ui_date_group, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_opa(ui_date_group, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_color(ui_date_group, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_opa(ui_date_group, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_day = lv_label_create(ui_date_group);
+    lv_obj_set_width(ui_day, LV_SIZE_CONTENT);   /// 1
+    lv_obj_set_height(ui_day, LV_SIZE_CONTENT);    /// 5
+    lv_obj_set_x(ui_day, -12);
+    lv_obj_set_y(ui_day, -29);
+    lv_obj_set_align(ui_day, LV_ALIGN_CENTER);
+    lv_label_set_text(ui_day, "MON");
+    lv_obj_set_style_text_color(ui_day, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_day, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_day, &ui_font_Subtitle, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_month = lv_label_create(ui_date_group);
+    lv_obj_set_width(ui_month, LV_SIZE_CONTENT);   /// 1
+    lv_obj_set_height(ui_month, LV_SIZE_CONTENT);    /// 1
+    lv_obj_set_x(ui_month, 0);
+    lv_obj_set_y(ui_month, -5);
+    lv_obj_set_align(ui_month, LV_ALIGN_CENTER);
+    lv_label_set_text(ui_month, "08 JULY");
+    lv_obj_set_style_text_color(ui_month, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_month, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_month, &ui_font_Title, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_year = lv_label_create(ui_date_group);
+    lv_obj_set_width(ui_year, LV_SIZE_CONTENT);   /// 1
+    lv_obj_set_height(ui_year, LV_SIZE_CONTENT);    /// 1
+    lv_obj_set_x(ui_year, -16);
+    lv_obj_set_y(ui_year, 17);
+    lv_obj_set_align(ui_year, LV_ALIGN_CENTER);
+    lv_label_set_text(ui_year, "2026");
+    lv_obj_set_style_text_color(ui_year, lv_color_hex(0x6B6B6B), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_year, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_year, &ui_font_Title, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_hour_group = lv_obj_create(ui_WatchFace);
+    lv_obj_set_width(ui_hour_group, 213);
+    lv_obj_set_height(ui_hour_group, 159);
+    lv_obj_set_x(ui_hour_group, 4);
+    lv_obj_set_y(ui_hour_group, 34);
+    lv_obj_remove_flag(ui_hour_group, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
+    lv_obj_set_style_bg_color(ui_hour_group, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_opa(ui_hour_group, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_color(ui_hour_group, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_opa(ui_hour_group, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_label_hour_1 = lv_label_create(ui_hour_group);
+    lv_obj_set_width(ui_label_hour_1, 95);
+    lv_obj_set_height(ui_label_hour_1, 129);
+    lv_obj_set_x(ui_label_hour_1, -49);
+    lv_obj_set_y(ui_label_hour_1, -14);
+    lv_obj_set_align(ui_label_hour_1, LV_ALIGN_CENTER);
+    lv_label_set_text(ui_label_hour_1, "2");
+    lv_obj_set_style_text_color(ui_label_hour_1, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_label_hour_1, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_label_hour_1, &ui_font_Number_extra, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_label_hour_2 = lv_label_create(ui_hour_group);
+    lv_obj_set_width(ui_label_hour_2, 123);
+    lv_obj_set_height(ui_label_hour_2, 129);
+    lv_obj_set_x(ui_label_hour_2, 62);
+    lv_obj_set_y(ui_label_hour_2, -14);
+    lv_obj_set_align(ui_label_hour_2, LV_ALIGN_CENTER);
+    lv_label_set_text(ui_label_hour_2, "9");
+    lv_obj_set_style_text_color(ui_label_hour_2, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_label_hour_2, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_label_hour_2, &ui_font_Number_extra, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_label_min = lv_label_create(ui_WatchFace);
+    lv_obj_set_width(ui_label_min, 143);
+    lv_obj_set_height(ui_label_min, 84);
+    lv_obj_set_x(ui_label_min, 74);
+    lv_obj_set_y(ui_label_min, -93);
+    lv_obj_set_align(ui_label_min, LV_ALIGN_CENTER);
+    lv_label_set_text(ui_label_min, "05");
+    lv_obj_set_style_text_color(ui_label_min, lv_color_hex(0xEE1E1E), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_label_min, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_label_min, &ui_font_Number_big, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_stepgroup = ui_stepgroup_create(ui_WatchFace);
+    lv_obj_set_width(ui_stepgroup, 100);
+    lv_obj_set_height(ui_stepgroup, 26);
+    lv_obj_set_x(ui_stepgroup, -137);
+    lv_obj_set_y(ui_stepgroup, -44);
+    lv_obj_set_align(ui_stepgroup, LV_ALIGN_CENTER);
+    lv_obj_set_style_border_color(ui_stepgroup, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_opa(ui_stepgroup, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    lv_obj_set_x(ui_comp_get_child(ui_stepgroup, UI_COMP_STEPGROUP_IMAGE1), -33);
+    lv_obj_set_y(ui_comp_get_child(ui_stepgroup, UI_COMP_STEPGROUP_IMAGE1), -1);
+    lv_obj_set_align(ui_comp_get_child(ui_stepgroup, UI_COMP_STEPGROUP_IMAGE1), LV_ALIGN_CENTER);
+    lv_image_set_scale(ui_comp_get_child(ui_stepgroup, UI_COMP_STEPGROUP_IMAGE1), 256);
+
+    lv_obj_set_x(ui_comp_get_child(ui_stepgroup, UI_COMP_STEPGROUP_LABEL1), 12);
+    lv_obj_set_y(ui_comp_get_child(ui_stepgroup, UI_COMP_STEPGROUP_LABEL1), -2);
+    lv_obj_set_align(ui_comp_get_child(ui_stepgroup, UI_COMP_STEPGROUP_LABEL1), LV_ALIGN_CENTER);
+    lv_label_set_text(ui_comp_get_child(ui_stepgroup, UI_COMP_STEPGROUP_LABEL1), "2000");
+    lv_obj_set_style_text_color(ui_comp_get_child(ui_stepgroup, UI_COMP_STEPGROUP_LABEL1), lv_color_hex(0xFFFFFF),
+                                LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_comp_get_child(ui_stepgroup, UI_COMP_STEPGROUP_LABEL1), 255,
+                              LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_comp_get_child(ui_stepgroup, UI_COMP_STEPGROUP_LABEL1), &ui_font_Title,
+                               LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_weather_group_1 = lv_obj_create(ui_WatchFace);
+    lv_obj_set_width(ui_weather_group_1, 106);
+    lv_obj_set_height(ui_weather_group_1, 44);
+    lv_obj_set_x(ui_weather_group_1, -129);
+    lv_obj_set_y(ui_weather_group_1, -1);
+    lv_obj_set_align(ui_weather_group_1, LV_ALIGN_CENTER);
+    lv_obj_remove_flag(ui_weather_group_1, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
+    lv_obj_set_style_bg_color(ui_weather_group_1, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_opa(ui_weather_group_1, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_color(ui_weather_group_1, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_opa(ui_weather_group_1, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_degree_1 = lv_label_create(ui_weather_group_1);
+    lv_obj_set_width(ui_degree_1, LV_SIZE_CONTENT);   /// 1
+    lv_obj_set_height(ui_degree_1, LV_SIZE_CONTENT);    /// 1
+    lv_obj_set_x(ui_degree_1, -25);
+    lv_obj_set_y(ui_degree_1, 0);
+    lv_obj_set_align(ui_degree_1, LV_ALIGN_CENTER);
+    lv_label_set_text(ui_degree_1, "25°");
+    lv_obj_set_style_text_color(ui_degree_1, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_degree_1, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_degree_1, &ui_font_H1, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_cloud_fog_1 = lv_image_create(ui_weather_group_1);
+    lv_image_set_src(ui_cloud_fog_1, &ui_img_weather_sun_cloud_png);
+    lv_obj_set_width(ui_cloud_fog_1, LV_SIZE_CONTENT);   /// 37
+    lv_obj_set_height(ui_cloud_fog_1, LV_SIZE_CONTENT);    /// 30
+    lv_obj_set_x(ui_cloud_fog_1, 27);
+    lv_obj_set_y(ui_cloud_fog_1, 0);
+    lv_obj_set_align(ui_cloud_fog_1, LV_ALIGN_CENTER);
+    lv_obj_add_flag(ui_cloud_fog_1, LV_OBJ_FLAG_CLICKABLE);     /// Flags
+    lv_obj_remove_flag(ui_cloud_fog_1, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
 
     uic_WatchFace = ui_WatchFace;
 
@@ -54,8 +224,20 @@ void ui_WatchFace_screen_destroy(void)
     // NULL screen variables
     uic_WatchFace = NULL;
     ui_WatchFace = NULL;
-    ui_labeltime = NULL;
-    ui_labeldate = NULL;
+    ui_battery = NULL;
+    ui_flash = NULL;
     ui_labelbattery = NULL;
+    ui_date_group = NULL;
+    ui_day = NULL;
+    ui_month = NULL;
+    ui_year = NULL;
+    ui_hour_group = NULL;
+    ui_label_hour_1 = NULL;
+    ui_label_hour_2 = NULL;
+    ui_label_min = NULL;
+    ui_stepgroup = NULL;
+    ui_weather_group_1 = NULL;
+    ui_degree_1 = NULL;
+    ui_cloud_fog_1 = NULL;
 
 }

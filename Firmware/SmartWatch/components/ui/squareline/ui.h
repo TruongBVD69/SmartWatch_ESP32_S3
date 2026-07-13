@@ -10,27 +10,39 @@
 extern "C" {
 #endif
 
-#include "lvgl.h"
+#include "lvgl/lvgl.h"
 
 #include "ui_helpers.h"
+#include "components/ui_comp.h"
+#include "components/ui_comp_hook.h"
 #include "ui_events.h"
 
 ///////////////////// SCREENS ////////////////////
 #include "screens/ui_WatchFace.h"
 #include "screens/ui_Launcher.h"
-#include "screens/ui_QuickSettings.h"
 #include "screens/ui_Notification.h"
 #include "screens/ui_Settings.h"
 #include "screens/ui_XiaoZhi.h"
 #include "screens/ui_Music.h"
 #include "screens/ui_Recorder.h"
-#include "screens/ui_About.h"
 #include "screens/ui_Boot.h"
 
 ///////////////////// VARIABLES ////////////////////
 
 // EVENTS
 extern lv_obj_t * ui____initial_actions0;
+
+// IMAGES AND IMAGE SETS
+LV_IMG_DECLARE(ui_img_flash_png);    // assets/flash.png
+LV_IMG_DECLARE(ui_img_step_png);    // assets/step.png
+LV_IMG_DECLARE(ui_img_weather_sun_cloud_png);    // assets/weather_sun_cloud.png
+
+// FONTS
+LV_FONT_DECLARE(ui_font_H1);
+LV_FONT_DECLARE(ui_font_Number_big);
+LV_FONT_DECLARE(ui_font_Number_extra);
+LV_FONT_DECLARE(ui_font_Subtitle);
+LV_FONT_DECLARE(ui_font_Title);
 
 // UI INIT
 void ui_init(void);

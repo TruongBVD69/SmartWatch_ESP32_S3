@@ -20,7 +20,6 @@ lv_obj_t * ui_btnsettings = NULL;
 void ui_Launcher_screen_init(void)
 {
     ui_Launcher = lv_obj_create(NULL);
-    lv_obj_remove_flag(ui_Launcher, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
 
     ui_btnxiaozhi = lv_button_create(ui_Launcher);
     lv_obj_set_width(ui_btnxiaozhi, 100);

@@ -163,6 +163,14 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void);
  */
 esp_err_t bsp_audio_deinit(void);
 
+/**
+ * @brief Synchronize cached BSP I2S enabled flags with external codec lifecycle
+ *
+ * Some codec close paths may disable I2S channels internally before bsp_audio_deinit().
+ * This helper lets higher layers keep BSP state consistent and avoid double-disable logs.
+ */
+void bsp_audio_set_channel_state(bool tx_enabled, bool rx_enabled);
+
 /**************************************************************************************************
  *
  * SPIFFS

@@ -12,47 +12,45 @@
 #include "logger.h"
 
 static const char *TAG = "sensor_service";
+enum {
+    SMARTWATCH_CORE_WORKER = 1,
+};
 static platform_imu_sample_t latest;
 static bool ready;
 static TaskHandle_t sensor_task_handle;
 static portMUX_TYPE sensor_lock = portMUX_INITIALIZER_UNLOCKED;
 
 #define SENSOR_SAMPLE_PERIOD_MS             40
-#define STEP_INTERVAL_MIN_MS                280
-#define STEP_INTERVAL_MAX_MS                1500
-#define STEP_CONFIRM_COUNT                  3
-#define STEP_ACTIVITY_TIMEOUT_MS            2500
-#define STEP_GRAVITY_ALPHA                  0.94f
-#define STEP_DYNAMIC_ALPHA                  0.35f
-#define STEP_ACTIVITY_ALPHA                 0.15f
+#define STEP_INTERVAL_MIN_MS                220
+#define STEP_INTERVAL_MAX_MS                1800
+#define STEP_ACTIVITY_TIMEOUT_MS            2000
+#define STEP_GRAVITY_ALPHA                  0.96f
+#define STEP_DYNAMIC_ALPHA                  0.45f
+#define STEP_ACTIVITY_ALPHA                 0.12f
 #define STEP_NOISE_ALPHA                    0.02f
-#define STEP_PEAK_THRESHOLD_MIN             0.12f
-#define STEP_PEAK_THRESHOLD_MAX             0.45f
-#define STEP_VALLEY_RESET_THRESHOLD         0.02f
-#define STEP_GYRO_GATE_DPS                  12.0f
-#define STEP_ACTIVITY_GATE                  0.08f
-#define STEP_INTERVAL_TOLERANCE_MS          220
+#define STEP_PEAK_THRESHOLD_MIN             0.045f
+#define STEP_PEAK_THRESHOLD_MAX             0.18f
+#define STEP_VALLEY_THRESHOLD_MIN           0.018f
+#define STEP_GYRO_GATE_DPS                  7.0f
+#define STEP_ACTIVITY_GATE                  0.025f
 #define SENSOR_DEBUG_LOG_PERIOD_MS          1000
 
 typedef struct {
     bool initialized;
     float gravity_mag;
     float dynamic_lp;
-    float activity_lp;
+    float motion_lp;
     float noise_floor;
-    float last_hp;
-    float prev_hp;
     float peak_value;
-    bool rising;
     bool armed;
-    uint32_t candidate_count;
+    bool rising;
     uint32_t step_count;
     uint32_t last_step_ms;
     uint32_t last_motion_ms;
     uint16_t cadence_spm;
     uint8_t confidence;
     bool walking;
-    uint16_t recent_intervals[4];
+    uint16_t recent_intervals[6];
     uint8_t recent_count;
 } pedometer_state_t;
 
@@ -106,11 +104,18 @@ static uint16_t pedometer_compute_cadence(const pedometer_state_t *state)
 }
 
 static uint8_t pedometer_compute_confidence(const pedometer_state_t *state, float amplitude,
-                                            float gyro_mag)
+                                            float gyro_mag, uint16_t interval_ms)
 {
-    int score = 35;
-    score += MIN((int)(amplitude * 120.0f), 30);
-    score += MIN((int)(gyro_mag * 0.7f), 20);
+    int score = 20;
+    score += MIN((int)(amplitude * 180.0f), 30);
+    score += MIN((int)(gyro_mag * 1.2f), 20);
+
+    if (interval_ms >= STEP_INTERVAL_MIN_MS && interval_ms <= STEP_INTERVAL_MAX_MS) {
+        score += 20;
+        if (interval_ms >= 260 && interval_ms <= 900) {
+            score += 10;
+        }
+    }
 
     if (state->recent_count >= 2) {
         uint16_t min_interval = state->recent_intervals[0];
@@ -122,11 +127,11 @@ static uint8_t pedometer_compute_confidence(const pedometer_state_t *state, floa
         const uint16_t spread = max_interval - min_interval;
         if (spread < 80) score += 20;
         else if (spread < 140) score += 10;
-        else score -= 10;
+        else if (spread > 260) score -= 10;
     }
 
-    if (state->candidate_count >= STEP_CONFIRM_COUNT) {
-        score += 15;
+    if (state->recent_count >= 4) {
+        score += 10;
     }
 
     return (uint8_t)MIN(MAX(score, 0), 100);
@@ -137,41 +142,26 @@ static bool pedometer_accept_step(pedometer_state_t *state, uint32_t now_ms, flo
 {
     if (state->last_step_ms != 0) {
         const uint32_t interval_ms = now_ms - state->last_step_ms;
-        if (interval_ms < STEP_INTERVAL_MIN_MS || interval_ms > STEP_INTERVAL_MAX_MS) {
-            state->candidate_count = 0;
-            state->recent_count = 0;
-            state->walking = false;
+        if (interval_ms < STEP_INTERVAL_MIN_MS) {
             return false;
         }
-
-        if (state->recent_count > 0) {
-            const uint16_t reference = state->recent_intervals[state->recent_count - 1];
-            const uint32_t diff = (interval_ms > reference) ? (interval_ms - reference)
-                                                            : (reference - interval_ms);
-            if (diff > STEP_INTERVAL_TOLERANCE_MS && state->candidate_count < STEP_CONFIRM_COUNT + 1) {
-                state->candidate_count = 1;
-                state->recent_count = 0;
-            }
+        if (interval_ms > STEP_INTERVAL_MAX_MS) {
+            state->recent_count = 0;
         }
         pedometer_push_interval(state, (uint16_t)interval_ms);
         state->cadence_spm = pedometer_compute_cadence(state);
+        state->confidence = pedometer_compute_confidence(state, amplitude, gyro_mag,
+                                                         (uint16_t)interval_ms);
+    } else {
+        state->confidence = 45;
     }
 
     state->last_step_ms = now_ms;
-    state->candidate_count++;
-
-    if (state->candidate_count >= STEP_CONFIRM_COUNT) {
-        if (!state->walking) {
-            state->step_count += STEP_CONFIRM_COUNT;
-        } else {
-            state->step_count++;
-        }
-        state->walking = true;
-        state->confidence = pedometer_compute_confidence(state, amplitude, gyro_mag);
-        return true;
+    state->step_count++;
+    state->walking = true;
+    if (state->confidence < 35) {
+        state->confidence = 35;
     }
-
-    state->confidence = 20;
     return false;
 }
 
@@ -180,7 +170,7 @@ static bool pedometer_process_sample(pedometer_state_t *state, const platform_im
 {
     if (!state->initialized) {
         state->gravity_mag = accel_mag;
-        state->noise_floor = 0.03f;
+        state->noise_floor = 0.02f;
         state->initialized = true;
         return false;
     }
@@ -189,32 +179,39 @@ static bool pedometer_process_sample(pedometer_state_t *state, const platform_im
                          (1.0f - STEP_GRAVITY_ALPHA) * accel_mag;
     const float hp = accel_mag - state->gravity_mag;
     state->dynamic_lp = STEP_DYNAMIC_ALPHA * hp + (1.0f - STEP_DYNAMIC_ALPHA) * state->dynamic_lp;
-    state->activity_lp = STEP_ACTIVITY_ALPHA * fabsf(state->dynamic_lp) +
-                         (1.0f - STEP_ACTIVITY_ALPHA) * state->activity_lp;
+    state->motion_lp = STEP_ACTIVITY_ALPHA * fabsf(state->dynamic_lp) +
+                       (1.0f - STEP_ACTIVITY_ALPHA) * state->motion_lp;
     state->noise_floor = STEP_NOISE_ALPHA * fabsf(hp) +
                          (1.0f - STEP_NOISE_ALPHA) * state->noise_floor;
 
-    const float peak_threshold = clampf(state->noise_floor * 3.2f + 0.04f,
+    const float peak_threshold = clampf(state->noise_floor * 4.0f + 0.025f,
                                         STEP_PEAK_THRESHOLD_MIN, STEP_PEAK_THRESHOLD_MAX);
-    const bool motion_gate = state->activity_lp >= STEP_ACTIVITY_GATE || gyro_mag >= STEP_GYRO_GATE_DPS;
+    const float valley_threshold = clampf(state->noise_floor * 2.0f + 0.012f,
+                                          STEP_VALLEY_THRESHOLD_MIN, 0.09f);
+    const bool motion_gate = state->motion_lp >= STEP_ACTIVITY_GATE || gyro_mag >= STEP_GYRO_GATE_DPS;
     if (motion_gate) {
         state->last_motion_ms = now_ms;
-    } else if ((now_ms - state->last_motion_ms) > STEP_ACTIVITY_TIMEOUT_MS) {
+    } else if (state->last_motion_ms != 0 &&
+               (now_ms - state->last_motion_ms) > STEP_ACTIVITY_TIMEOUT_MS) {
         state->walking = false;
-        state->candidate_count = 0;
         state->recent_count = 0;
         state->cadence_spm = 0;
         state->confidence = 0;
+        state->armed = false;
+        state->rising = false;
+        state->peak_value = 0.0f;
     }
 
     bool counted = false;
-    if (state->dynamic_lp > state->prev_hp) {
+    if (state->dynamic_lp < -valley_threshold) {
+        state->armed = true;
+    }
+    if (state->dynamic_lp > state->peak_value) {
+        state->peak_value = state->dynamic_lp;
         state->rising = true;
-        if (state->dynamic_lp > state->peak_value) {
-            state->peak_value = state->dynamic_lp;
-        }
-    } else if (state->rising) {
-        if (state->peak_value >= peak_threshold && motion_gate && state->armed) {
+    } else if (state->rising && state->peak_value >= peak_threshold &&
+               state->dynamic_lp < (state->peak_value * 0.55f)) {
+        if (state->armed && motion_gate) {
             counted = pedometer_accept_step(state, now_ms, state->peak_value, gyro_mag);
         }
         state->rising = false;
@@ -222,12 +219,6 @@ static bool pedometer_process_sample(pedometer_state_t *state, const platform_im
         state->armed = false;
     }
 
-    if (state->dynamic_lp < -STEP_VALLEY_RESET_THRESHOLD) {
-        state->armed = true;
-    }
-
-    state->last_hp = hp;
-    state->prev_hp = state->dynamic_lp;
     (void)sample;
     return counted;
 }
@@ -327,7 +318,8 @@ static esp_err_t sensor_start(void)
     if (sensor_task_handle != NULL) {
         return ESP_OK;
     }
-    return xTaskCreate(sensor_task, "sensor", 3072, NULL, 4, &sensor_task_handle) == pdPASS
+    return xTaskCreatePinnedToCore(sensor_task, "sensor", 3072, NULL, 4, &sensor_task_handle,
+                                   SMARTWATCH_CORE_WORKER) == pdPASS
                ? ESP_OK : ESP_ERR_NO_MEM;
 }
 

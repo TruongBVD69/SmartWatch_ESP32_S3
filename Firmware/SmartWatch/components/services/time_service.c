@@ -7,6 +7,9 @@
 #include "logger.h"
 
 static const char *TAG = "time_service";
+enum {
+    SMARTWATCH_CORE_WORKER = 1,
+};
 static platform_datetime_t latest;
 static bool ready;
 static TaskHandle_t time_task_handle;
@@ -60,7 +63,8 @@ static esp_err_t time_start(void)
     if (time_task_handle != NULL) {
         return ESP_OK;
     }
-    return xTaskCreate(time_task, "time", 3072, NULL, 4, &time_task_handle) == pdPASS
+    return xTaskCreatePinnedToCore(time_task, "time", 3072, NULL, 4, &time_task_handle,
+                                   SMARTWATCH_CORE_WORKER) == pdPASS
                ? ESP_OK : ESP_ERR_NO_MEM;
 }
 

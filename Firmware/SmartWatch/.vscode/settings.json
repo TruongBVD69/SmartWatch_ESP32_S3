@@ -18,5 +18,5 @@
     "--query-driver=**",
     "--compile-commands-dir=/home/truongbvd111/work/Git/SmartWatch_ESP32_S3/Firmware/SmartWatch/build"
   ],
-  "idf.flashType": "JTAG"
+  "idf.flashType": "UART"
 }

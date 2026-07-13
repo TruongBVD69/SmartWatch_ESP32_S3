@@ -7,6 +7,9 @@
 #include "logger.h"
 
 static const char *TAG = "battery_service";
+enum {
+    SMARTWATCH_CORE_WORKER = 1,
+};
 static platform_power_status_t latest;
 static bool ready;
 static TaskHandle_t battery_task_handle;
@@ -54,7 +57,8 @@ static esp_err_t battery_start(void)
     if (battery_task_handle != NULL) {
         return ESP_OK;
     }
-    return xTaskCreate(battery_task, "battery", 3072, NULL, 4, &battery_task_handle) == pdPASS
+    return xTaskCreatePinnedToCore(battery_task, "battery", 3072, NULL, 4, &battery_task_handle,
+                                   SMARTWATCH_CORE_WORKER) == pdPASS
                ? ESP_OK : ESP_ERR_NO_MEM;
 }
 

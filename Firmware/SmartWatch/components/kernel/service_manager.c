@@ -26,6 +26,9 @@ static TaskHandle_t health_task_handle;
 static TaskHandle_t recovery_task_handle;
 
 static const char *TAG = "services";
+enum {
+    SMARTWATCH_CORE_WORKER = 1,
+};
 
 static uint32_t now_ms(void)
 {
@@ -242,11 +245,13 @@ esp_err_t service_manager_start_all(void)
         }
     }
     if (health_task_handle == NULL &&
-        xTaskCreate(health_task, "svc_health", 3072, NULL, 2, &health_task_handle) != pdPASS) {
+        xTaskCreatePinnedToCore(health_task, "svc_health", 3072, NULL, 2, &health_task_handle,
+                                SMARTWATCH_CORE_WORKER) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     if (recovery_task_handle == NULL &&
-        xTaskCreate(recovery_task, "svc_recover", 3584, NULL, 3, &recovery_task_handle) != pdPASS) {
+        xTaskCreatePinnedToCore(recovery_task, "svc_recover", 3584, NULL, 3,
+                                &recovery_task_handle, SMARTWATCH_CORE_WORKER) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return critical_err;

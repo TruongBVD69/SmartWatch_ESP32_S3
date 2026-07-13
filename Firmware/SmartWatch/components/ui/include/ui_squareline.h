@@ -11,11 +11,13 @@ typedef enum {
     UI_SQUARELINE_SCREEN_LAUNCHER,
     UI_SQUARELINE_SCREEN_SETTINGS,
     UI_SQUARELINE_SCREEN_DIAGNOSTICS,
+    UI_SQUARELINE_SCREEN_BOOT,
 } ui_squareline_screen_id_t;
 
 esp_err_t ui_squareline_init(void);
 bool ui_squareline_available(void);
 lv_obj_t *ui_squareline_create_screen(ui_squareline_screen_id_t screen_id);
+esp_err_t ui_squareline_show_boot(const char *text, uint32_t fade_in_ms);
 bool ui_squareline_watchface_bind(lv_obj_t **time_label, lv_obj_t **date_label,
                                   lv_obj_t **battery_label);
 void ui_squareline_watchface_set_time(unsigned hour, unsigned minute, unsigned day,

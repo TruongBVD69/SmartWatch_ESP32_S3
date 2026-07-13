@@ -7,6 +7,7 @@
 
 lv_obj_t * uic_Settings;
 lv_obj_t * ui_Settings = NULL;
+lv_obj_t * ui_Label7 = NULL;
 // event funtions
 
 // build funtions
@@ -14,7 +15,19 @@ lv_obj_t * ui_Settings = NULL;
 void ui_Settings_screen_init(void)
 {
     ui_Settings = lv_obj_create(NULL);
-    lv_obj_remove_flag(ui_Settings, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
+    lv_obj_set_style_bg_color(ui_Settings, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_opa(ui_Settings, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_Label7 = lv_label_create(ui_Settings);
+    lv_obj_set_width(ui_Label7, LV_SIZE_CONTENT);   /// 1
+    lv_obj_set_height(ui_Label7, LV_SIZE_CONTENT);    /// 1
+    lv_obj_set_x(ui_Label7, 0);
+    lv_obj_set_y(ui_Label7, -236);
+    lv_obj_set_align(ui_Label7, LV_ALIGN_CENTER);
+    lv_label_set_text(ui_Label7, "Settings");
+    lv_obj_set_style_text_color(ui_Label7, lv_color_hex(0x090909), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_Label7, 250, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_Label7, &ui_font_Title, LV_PART_MAIN | LV_STATE_DEFAULT);
 
     uic_Settings = ui_Settings;
 
@@ -27,5 +40,6 @@ void ui_Settings_screen_destroy(void)
     // NULL screen variables
     uic_Settings = NULL;
     ui_Settings = NULL;
+    ui_Label7 = NULL;
 
 }

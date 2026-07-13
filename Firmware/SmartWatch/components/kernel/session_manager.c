@@ -15,6 +15,9 @@
 #include "storage_manager.h"
 
 static const char *TAG = "session";
+enum {
+    SMARTWATCH_CORE_SYSTEM = 0,
+};
 
 #define SESSION_POLL_MS                       100
 #define SESSION_DEFAULT_IDLE_TIMEOUT_MS      15000
@@ -43,6 +46,8 @@ static int64_t last_activity_us;
 static int64_t deep_sleep_retry_after_us;
 static bool external_power_present;
 static bool power_status_known;
+static bool wake_input_blocked;
+static platform_input_id_t wake_input_blocked_id;
 static session_config_t session_config = {
     .idle_timeout_ms = SESSION_DEFAULT_IDLE_TIMEOUT_MS,
     .dim_timeout_ms = SESSION_DEFAULT_DIM_TIMEOUT_MS,
@@ -254,6 +259,19 @@ static void session_wake_locked(session_reason_t reason)
     session_transition_locked(SESSION_STATE_ACTIVE, reason);
 }
 
+static bool session_should_block_input_locked(const platform_input_event_t *input)
+{
+    if (!wake_input_blocked || input == NULL || input->input != wake_input_blocked_id) {
+        return false;
+    }
+
+    if (input->action == PLATFORM_INPUT_RELEASE) {
+        wake_input_blocked = false;
+        ESP_LOGI(TAG, "Wake input released, actions re-enabled");
+    }
+    return true;
+}
+
 void session_manager_note_activity(session_reason_t reason)
 {
     if (state_lock == NULL) {
@@ -370,6 +388,7 @@ esp_err_t session_manager_init(void)
     deep_sleep_retry_after_us = 0;
     external_power_present = false;
     power_status_known = false;
+    wake_input_blocked = false;
     session_config_load();
     session_power_status_refresh();
     const platform_wakeup_cause_t wakeup = platform_power_get_wakeup_cause();
@@ -379,16 +398,17 @@ esp_err_t session_manager_init(void)
         session.state = SESSION_STATE_ACTIVE;
         session.reason = session_reason_from_wakeup(wakeup);
         session.brightness = session_config.active_brightness;
-        session_apply_display_locked();
         session_publish_locked();
         xSemaphoreGive(state_lock);
     }
 
-    if (xTaskCreate(session_task, "session_task", 3072, NULL, 4, NULL) != pdPASS) {
+    if (xTaskCreatePinnedToCore(session_task, "session_task", 3072, NULL, 4, NULL,
+                                SMARTWATCH_CORE_SYSTEM) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
-    if (xTaskCreate(power_task, "power_task", 3072, NULL, 4, NULL) != pdPASS) {
+    if (xTaskCreatePinnedToCore(power_task, "power_task", 3072, NULL, 4, NULL,
+                                SMARTWATCH_CORE_SYSTEM) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -405,7 +425,21 @@ bool session_manager_handle_input(const platform_input_event_t *input)
         return false;
     }
 
+    if (session_should_block_input_locked(input)) {
+        xSemaphoreGive(state_lock);
+        return true;
+    }
+
     const bool consume_for_wake = (session.state == SESSION_STATE_SLEEP_REQUESTED);
+    if (consume_for_wake &&
+        (input->input == PLATFORM_INPUT_BOOT || input->input == PLATFORM_INPUT_POWER)) {
+        wake_input_blocked = true;
+        wake_input_blocked_id = input->input;
+        session_wake_locked(SESSION_REASON_INPUT);
+        xSemaphoreGive(state_lock);
+        return true;
+    }
+
     xSemaphoreGive(state_lock);
     session_manager_note_activity(SESSION_REASON_INPUT);
 

@@ -18,6 +18,7 @@ enum {
     FT3168_REG_POWER_MODE = 0xA5,
     FT3168_DEVICE_ID = 0x03,
     FT3168_POWER_ACTIVE = 0x00,
+    FT3168_INIT_RETRIES = 5,
 };
 
 static esp_err_t ft3168_read(esp_lcd_touch_handle_t tp, uint8_t reg, uint8_t *data, size_t len)
@@ -28,6 +29,32 @@ static esp_err_t ft3168_read(esp_lcd_touch_handle_t tp, uint8_t reg, uint8_t *da
 static esp_err_t ft3168_write(esp_lcd_touch_handle_t tp, uint8_t reg, uint8_t value)
 {
     return esp_lcd_panel_io_tx_param(tp->io, reg, &value, 1);
+}
+
+static esp_err_t ft3168_read_with_retry(esp_lcd_touch_handle_t tp, uint8_t reg, uint8_t *data, size_t len)
+{
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < FT3168_INIT_RETRIES; ++attempt) {
+        err = ft3168_read(tp, reg, data, len);
+        if (err == ESP_OK) {
+            return ESP_OK;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return err;
+}
+
+static esp_err_t ft3168_write_with_retry(esp_lcd_touch_handle_t tp, uint8_t reg, uint8_t value)
+{
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < FT3168_INIT_RETRIES; ++attempt) {
+        err = ft3168_write(tp, reg, value);
+        if (err == ESP_OK) {
+            return ESP_OK;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return err;
 }
 
 static void ft3168_clear_points(esp_lcd_touch_handle_t tp)
@@ -178,14 +205,15 @@ esp_err_t esp_lcd_touch_new_i2c_ft3168(const esp_lcd_panel_io_handle_t io,
     }
 
     uint8_t device_id = 0;
-    if ((err = ft3168_read(tp, FT3168_REG_DEVICE_ID, &device_id, 1)) != ESP_OK) {
-        goto fail;
+    if ((err = ft3168_read_with_retry(tp, FT3168_REG_DEVICE_ID, &device_id, 1)) != ESP_OK) {
+        ESP_LOGW(TAG, "Device ID read failed after retries: %s", esp_err_to_name(err));
+        device_id = 0x00;
     }
     if (device_id != FT3168_DEVICE_ID) {
         ESP_LOGW(TAG, "Unexpected device ID 0x%02X (expected 0x%02X)", device_id, FT3168_DEVICE_ID);
     }
-    if ((err = ft3168_write(tp, FT3168_REG_POWER_MODE, FT3168_POWER_ACTIVE)) != ESP_OK) {
-        goto fail;
+    if ((err = ft3168_write_with_retry(tp, FT3168_REG_POWER_MODE, FT3168_POWER_ACTIVE)) != ESP_OK) {
+        ESP_LOGW(TAG, "Power mode write failed after retries: %s", esp_err_to_name(err));
     }
 
     ESP_LOGI(TAG, "Initialized, device ID 0x%02X, active mode", device_id);

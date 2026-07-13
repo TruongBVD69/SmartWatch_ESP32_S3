@@ -6,6 +6,7 @@ idf_component_register(
         "sensor_service.c"
         "audio_service.c"
         "storage_service.c"
+        "boot_sound.c"
     INCLUDE_DIRS "include"
     REQUIRES platform kernel esp_system
 )

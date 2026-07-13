@@ -7,6 +7,7 @@
 
 lv_obj_t * uic_Boot;
 lv_obj_t * ui_Boot = NULL;
+lv_obj_t * ui_Label9 = NULL;
 // event funtions
 
 // build funtions
@@ -15,6 +16,13 @@ void ui_Boot_screen_init(void)
 {
     ui_Boot = lv_obj_create(NULL);
     lv_obj_remove_flag(ui_Boot, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
+
+    ui_Label9 = lv_label_create(ui_Boot);
+    lv_obj_set_width(ui_Label9, LV_SIZE_CONTENT);   /// 1
+    lv_obj_set_height(ui_Label9, LV_SIZE_CONTENT);    /// 1
+    lv_obj_set_align(ui_Label9, LV_ALIGN_CENTER);
+    lv_label_set_text(ui_Label9, "Powered by TruongBVD\nTruongbvd-embedded.io.vn");
+    lv_obj_set_style_text_font(ui_Label9, &ui_font_Subtitle, LV_PART_MAIN | LV_STATE_DEFAULT);
 
     uic_Boot = ui_Boot;
 
@@ -27,5 +35,6 @@ void ui_Boot_screen_destroy(void)
     // NULL screen variables
     uic_Boot = NULL;
     ui_Boot = NULL;
+    ui_Label9 = NULL;
 
 }

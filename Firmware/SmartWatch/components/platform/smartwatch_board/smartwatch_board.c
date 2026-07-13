@@ -12,6 +12,10 @@
 #include "freertos/task.h"
 
 static const char *TAG = "smartwatch_board";
+enum {
+    SMARTWATCH_CORE_SYSTEM = 0,
+    SMARTWATCH_CORE_WORKER = 1,
+};
 
 static bool initialized;
 static lv_display_t *display;
@@ -109,7 +113,9 @@ static esp_err_t init_power_events(void)
         return ESP_ERR_NO_MEM;
     }
     esp_err_t err = smartwatch_power_driver_get_status(initial);
-    if (err != ESP_OK || xTaskCreate(power_event_task, "board_power", 4096, initial, 4, NULL) != pdPASS) {
+    if (err != ESP_OK ||
+        xTaskCreatePinnedToCore(power_event_task, "board_power", 4096, initial, 4, NULL,
+                                SMARTWATCH_CORE_SYSTEM) != pdPASS) {
         free(initial);
         vQueueDelete(power_event_queue);
         power_event_queue = NULL;
@@ -199,7 +205,8 @@ static esp_err_t init_buttons(void)
         buttons[i].raw_changed_at = now;
         buttons[i].pressed_at = now;
     }
-    return xTaskCreate(button_task, "board_buttons", 3072, NULL, 5, NULL) == pdPASS
+    return xTaskCreatePinnedToCore(button_task, "board_buttons", 3072, NULL, 5, NULL,
+                                   SMARTWATCH_CORE_SYSTEM) == pdPASS
                ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
@@ -244,8 +251,10 @@ esp_err_t smartwatch_board_init(const smartwatch_board_config_t *config)
     memset(&status, 0, sizeof(status));
 
     if (config->init_display) {
+        ESP_LOGI(TAG, "Initializing display/LVGL");
         lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
         lvgl_cfg.task_priority = 5;
+        lvgl_cfg.task_affinity = SMARTWATCH_CORE_WORKER;
 
         const bsp_display_cfg_t display_cfg = {
             .lvgl_port_cfg = lvgl_cfg,
@@ -262,12 +271,16 @@ esp_err_t smartwatch_board_init(const smartwatch_board_config_t *config)
         if (display == NULL) {
             return ESP_FAIL;
         }
+        ESP_LOGI(TAG, "Display/LVGL ready");
         status.display_ready = true;
         status.touch_ready = (bsp_display_get_input_dev() != NULL);
+        ESP_LOGI(TAG, "Touch ready=%d", status.touch_ready);
     }
 
+    ESP_LOGI(TAG, "Initializing optional I2C devices");
     init_optional_i2c_devices(config);
     if (config->init_power) {
+        ESP_LOGI(TAG, "Initializing power subsystem");
         esp_err_t err = smartwatch_power_driver_init(bsp_i2c_get_handle());
         if (err == ESP_OK) {
             err = init_power_events();
@@ -278,6 +291,7 @@ esp_err_t smartwatch_board_init(const smartwatch_board_config_t *config)
         }
     }
     if (config->init_buttons) {
+        ESP_LOGI(TAG, "Initializing buttons");
         esp_err_t err = init_buttons();
         status.buttons_ready = (err == ESP_OK);
         if (err != ESP_OK) {
