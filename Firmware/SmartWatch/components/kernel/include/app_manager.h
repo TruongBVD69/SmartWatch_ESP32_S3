@@ -10,6 +10,7 @@ typedef enum {
     APP_ID_SETTINGS,
     APP_ID_DIAGNOSTICS,
     APP_ID_XIAOZHI,
+    APP_ID_VIDEOPLAYER,
     APP_ID_MAX
 } app_id_t;
 

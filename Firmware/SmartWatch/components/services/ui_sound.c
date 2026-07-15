@@ -15,20 +15,11 @@
 #include "storage_service.h"
 
 static const char *TAG = "ui_sound";
-static const char *TOUCH_SOUND_KEY = "set_touch_snd";
 static const char *SOUND_VOLUME_KEY = "set_snd_vol";
 static const char *SILENT_MODE_KEY = "set_silent";
-static const char *TOUCH_SOUND_PATHS[] = {
-    "/sdcard/audio/ui/tap.wav",
-    "/sdcard/audio/ui/touch.wav",
-    "/sdcard/audio/ui/click.wav",
-};
-static const int64_t TOUCH_SOUND_MAX_US = 300 * 1000;
-static const int64_t TOUCH_SOUND_MIN_GAP_US = 80 * 1000;
-static const int64_t TOUCH_SOUND_MOUNT_RETRY_US = 5 * 1000 * 1000;
 
 enum {
-    SMARTWATCH_CORE_WORKER = 1,
+    SMARTWATCH_CORE_SYSTEM = 0,
 };
 
 typedef struct {
@@ -39,9 +30,54 @@ typedef struct {
     uint32_t data_size;
 } wav_info_t;
 
-static TaskHandle_t touch_sound_task_handle;
-static int64_t last_touch_sound_us;
+typedef struct {
+    const char *nvs_enable_key;
+    bool default_enabled;
+    const char *const *paths;
+    size_t paths_count;
+    int64_t max_duration_us;
+    bool use_system_volume;
+    float fixed_volume;
+    int64_t min_gap_us;
+} ui_sound_config_t;
+
+static const char *BOOT_SOUND_PATHS[] = {
+    "/sdcard/audio/boot/boot.wav",
+};
+
+static const char *TOUCH_SOUND_PATHS[] = {
+    "/sdcard/audio/ui/tap.wav",
+    "/sdcard/audio/ui/touch.wav",
+    "/sdcard/audio/ui/click.wav",
+};
+
+static const ui_sound_config_t SOUND_CONFIGS[UI_SOUND_MAX] = {
+    [UI_SOUND_BOOT] = {
+        .nvs_enable_key = "set_boot_snd",
+        .default_enabled = true,
+        .paths = BOOT_SOUND_PATHS,
+        .paths_count = sizeof(BOOT_SOUND_PATHS) / sizeof(BOOT_SOUND_PATHS[0]),
+        .max_duration_us = 4000000,
+        .use_system_volume = true,
+        .fixed_volume = 0.0f,
+        .min_gap_us = 0,
+    },
+    [UI_SOUND_TAP] = {
+        .nvs_enable_key = "set_touch_snd",
+        .default_enabled = false,
+        .paths = TOUCH_SOUND_PATHS,
+        .paths_count = sizeof(TOUCH_SOUND_PATHS) / sizeof(TOUCH_SOUND_PATHS[0]),
+        .max_duration_us = 300000,
+        .use_system_volume = true,
+        .fixed_volume = 0.0f,
+        .min_gap_us = 250000,
+    },
+};
+
+static TaskHandle_t ui_sound_task_handle;
+static int64_t last_play_us[UI_SOUND_MAX];
 static int64_t last_mount_failure_us;
+#define MOUNT_RETRY_US (5 * 1000 * 1000)
 
 static uint16_t read_le16(const uint8_t *data)
 {
@@ -54,17 +90,21 @@ static uint32_t read_le32(const uint8_t *data)
            ((uint32_t)data[3] << 24);
 }
 
-static bool touch_sound_enabled(void)
+static bool ui_sound_enabled(const ui_sound_config_t *cfg)
 {
-    uint32_t enabled = 0;
-    if (storage_manager_get_u32(TOUCH_SOUND_KEY, &enabled) != ESP_OK) {
-        return false;
+    uint32_t enabled = cfg->default_enabled ? 1 : 0;
+    if (storage_manager_get_u32(cfg->nvs_enable_key, &enabled) != ESP_OK) {
+        // use default
     }
     return enabled != 0;
 }
 
-static float touch_sound_volume_percent(void)
+static float ui_sound_get_volume(const ui_sound_config_t *cfg)
 {
+    if (!cfg->use_system_volume) {
+        return cfg->fixed_volume;
+    }
+
     uint32_t silent_mode = 0;
     if (storage_manager_get_u32(SILENT_MODE_KEY, &silent_mode) == ESP_OK && silent_mode != 0) {
         return 0.0f;
@@ -139,29 +179,41 @@ static esp_err_t parse_wav(FILE *file, wav_info_t *info)
     return ESP_OK;
 }
 
-static const char *find_touch_sound_path(void)
+static const char *resolved_paths[UI_SOUND_MAX];
+
+static const char *find_sound_path(ui_sound_t sound, const ui_sound_config_t *cfg)
 {
-    for (size_t i = 0; i < sizeof(TOUCH_SOUND_PATHS) / sizeof(TOUCH_SOUND_PATHS[0]); ++i) {
-        FILE *file = fopen(TOUCH_SOUND_PATHS[i], "rb");
+    if (resolved_paths[sound] != NULL) {
+        return resolved_paths[sound];
+    }
+
+    for (size_t i = 0; i < cfg->paths_count; ++i) {
+        FILE *file = fopen(cfg->paths[i], "rb");
         if (file != NULL) {
             fclose(file);
-            return TOUCH_SOUND_PATHS[i];
+            resolved_paths[sound] = cfg->paths[i];
+            return cfg->paths[i];
         }
     }
     return NULL;
 }
 
-static void touch_sound_task(void *arg)
+static void ui_sound_task(void *arg)
 {
-    (void)arg;
-    if (!touch_sound_enabled()) {
+    ui_sound_t sound = (ui_sound_t)(uintptr_t)arg;
+    if (sound >= UI_SOUND_MAX) {
+        goto done;
+    }
+
+    const ui_sound_config_t *cfg = &SOUND_CONFIGS[sound];
+    if (!ui_sound_enabled(cfg)) {
         goto done;
     }
 
     bool mounted_here = false;
     if (!storage_service_sd_is_mounted()) {
         const int64_t now_us = esp_timer_get_time();
-        if ((now_us - last_mount_failure_us) < TOUCH_SOUND_MOUNT_RETRY_US) {
+        if (last_mount_failure_us != 0 && (now_us - last_mount_failure_us) < MOUNT_RETRY_US) {
             goto done;
         }
 
@@ -175,15 +227,15 @@ static void touch_sound_task(void *arg)
         last_mount_failure_us = 0;
     }
 
-    const char *path = find_touch_sound_path();
+    const char *path = find_sound_path(sound, cfg);
     if (path == NULL) {
-        ESP_LOGW(TAG, "Touch sound not found in /sdcard/audio/ui");
+        ESP_LOGW(TAG, "Sound file not found for type %d", (int)sound);
         goto cleanup_mount;
     }
 
     FILE *file = fopen(path, "rb");
     if (file == NULL) {
-        ESP_LOGW(TAG, "Touch sound open failed: %s", path);
+        ESP_LOGW(TAG, "Sound open failed: %s", path);
         goto cleanup_mount;
     }
 
@@ -198,17 +250,21 @@ static void touch_sound_task(void *arg)
     const platform_audio_config_t config = PLATFORM_AUDIO_CONFIG_DEFAULT();
     err = audio_service_start(&config, true, false);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Audio start failed: %s", esp_err_to_name(err));
+        if (err == ESP_ERR_INVALID_STATE) {
+            ESP_LOGD(TAG, "Audio start failed (busy): %s", esp_err_to_name(err));
+        } else {
+            ESP_LOGW(TAG, "Audio start failed: %s", esp_err_to_name(err));
+        }
         goto cleanup_file;
     }
 
-    const float volume_percent = touch_sound_volume_percent();
+    const float volume_percent = ui_sound_get_volume(cfg);
     (void)audio_service_set_volume(volume_percent);
     ESP_LOGI(TAG, "Playing %s at %.0f%%", path, (double)volume_percent);
 
     uint8_t buffer[512];
     uint32_t remaining = info.data_size;
-    int64_t deadline_us = esp_timer_get_time() + TOUCH_SOUND_MAX_US;
+    int64_t deadline_us = esp_timer_get_time() + cfg->max_duration_us;
     while (remaining > 0) {
         if (esp_timer_get_time() >= deadline_us) {
             break;
@@ -224,6 +280,7 @@ static void touch_sound_task(void *arg)
             break;
         }
         remaining -= (uint32_t)read_len;
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 
     err = audio_service_stop();
@@ -235,35 +292,46 @@ cleanup_file:
     fclose(file);
 
 cleanup_mount:
-    if (mounted_here) {
-        err = storage_service_unmount_sd();
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "SD unmount failed: %s", esp_err_to_name(err));
-        }
-    }
+    // Keep the SD card mounted permanently to avoid mount latency on subsequent playbacks.
+    (void)mounted_here;
 
 done:
-    touch_sound_task_handle = NULL;
+    ui_sound_task_handle = NULL;
     vTaskDelete(NULL);
 }
 
-void ui_sound_try_play_tap(void)
+void ui_sound_play(ui_sound_t sound)
 {
-    if (!touch_sound_enabled()) {
+    if (sound >= UI_SOUND_MAX) {
+        return;
+    }
+
+    const ui_sound_config_t *cfg = &SOUND_CONFIGS[sound];
+    if (!ui_sound_enabled(cfg)) {
         return;
     }
 
     const int64_t now_us = esp_timer_get_time();
-    if (touch_sound_task_handle != NULL || (now_us - last_touch_sound_us) < TOUCH_SOUND_MIN_GAP_US) {
+    if (ui_sound_task_handle != NULL || (now_us - last_play_us[sound]) < cfg->min_gap_us) {
         return;
     }
 
-    last_touch_sound_us = now_us;
-    BaseType_t ok = xTaskCreatePinnedToCore(touch_sound_task, "ui_sound", 4096, NULL,
-                                            tskIDLE_PRIORITY + 1, &touch_sound_task_handle,
-                                            SMARTWATCH_CORE_WORKER);
+    last_play_us[sound] = now_us;
+    BaseType_t ok = xTaskCreatePinnedToCore(ui_sound_task, "ui_sound", 4096, (void *)(uintptr_t)sound,
+                                            tskIDLE_PRIORITY + 1, &ui_sound_task_handle,
+                                            SMARTWATCH_CORE_SYSTEM);
     if (ok != pdPASS) {
-        touch_sound_task_handle = NULL;
-        ESP_LOGW(TAG, "Failed to create touch sound task");
+        ui_sound_task_handle = NULL;
+        ESP_LOGW(TAG, "Failed to create ui_sound task");
     }
+}
+
+void ui_sound_play_boot(void)
+{
+    ui_sound_play(UI_SOUND_BOOT);
+}
+
+void ui_sound_try_play_tap(void)
+{
+    ui_sound_play(UI_SOUND_TAP);
 }

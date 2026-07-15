@@ -25,6 +25,36 @@ static lv_obj_t *session_label;
 static lv_obj_t *battery_panel;
 static lv_obj_t *motion_panel;
 static lv_obj_t *health_panel;
+static bool events_subscribed;
+
+static void event_handler(void *arg, esp_event_base_t base, int32_t id, void *data);
+static void watchface_subscribe_events(void)
+{
+    if (events_subscribed) {
+        return;
+    }
+
+    event_bus_subscribe(EVENT_TIME_UPDATED, event_handler, NULL);
+    event_bus_subscribe(EVENT_BATTERY_UPDATED, event_handler, NULL);
+    event_bus_subscribe(EVENT_SENSOR_UPDATED, event_handler, NULL);
+    event_bus_subscribe(EVENT_SERVICE_STATE, event_handler, NULL);
+    event_bus_subscribe(EVENT_SESSION_STATE, event_handler, NULL);
+    events_subscribed = true;
+}
+
+static void watchface_unsubscribe_events(void)
+{
+    if (!events_subscribed) {
+        return;
+    }
+
+    event_bus_unsubscribe(EVENT_TIME_UPDATED, event_handler);
+    event_bus_unsubscribe(EVENT_BATTERY_UPDATED, event_handler);
+    event_bus_unsubscribe(EVENT_SENSOR_UPDATED, event_handler);
+    event_bus_unsubscribe(EVENT_SERVICE_STATE, event_handler);
+    event_bus_unsubscribe(EVENT_SESSION_STATE, event_handler);
+    events_subscribed = false;
+}
 
 static void refresh_time(const event_time_t *time)
 {
@@ -140,11 +170,6 @@ static esp_err_t watchface_init(void)
             health_panel = NULL;
             ui_manager_unlock();
 
-            event_bus_subscribe(EVENT_TIME_UPDATED, event_handler, NULL);
-            event_bus_subscribe(EVENT_BATTERY_UPDATED, event_handler, NULL);
-            event_bus_subscribe(EVENT_SENSOR_UPDATED, event_handler, NULL);
-            event_bus_subscribe(EVENT_SERVICE_STATE, event_handler, NULL);
-            event_bus_subscribe(EVENT_SESSION_STATE, event_handler, NULL);
             return ESP_OK;
         }
     }
@@ -251,17 +276,13 @@ static esp_err_t watchface_init(void)
     lv_obj_center(label);
     ui_manager_unlock();
 
-    event_bus_subscribe(EVENT_TIME_UPDATED, event_handler, NULL);
-    event_bus_subscribe(EVENT_BATTERY_UPDATED, event_handler, NULL);
-    event_bus_subscribe(EVENT_SENSOR_UPDATED, event_handler, NULL);
-    event_bus_subscribe(EVENT_SERVICE_STATE, event_handler, NULL);
-    event_bus_subscribe(EVENT_SESSION_STATE, event_handler, NULL);
     return ESP_OK;
 }
 
 static esp_err_t watchface_enter(void *param)
 {
     (void)param;
+    watchface_subscribe_events();
     platform_datetime_t time;
     if (time_service_get(&time) == ESP_OK) {
         const event_time_t event = {
@@ -309,11 +330,23 @@ static esp_err_t watchface_enter(void *param)
     return screen_manager_show(screen);
 }
 
+static esp_err_t watchface_pause(void)
+{
+    watchface_unsubscribe_events();
+    return ESP_OK;
+}
+
+static esp_err_t watchface_exit(void)
+{
+    watchface_unsubscribe_events();
+    return ESP_OK;
+}
+
 const app_t *watchface_app_descriptor(void)
 {
     static const app_t app = {
         .id = APP_ID_WATCHFACE, .name = "WatchFace", .init = watchface_init,
-        .enter = watchface_enter,
+        .enter = watchface_enter, .exit = watchface_exit, .pause = watchface_pause,
     };
     return &app;
 }

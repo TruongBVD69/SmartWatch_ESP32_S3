@@ -1,107 +1,186 @@
 #include "launcher_app.h"
 
+#include "app_manager.h"
 #include "battery_service.h"
+#include "esp_log.h"
+#include "screen_manager.h"
 #include "service_manager.h"
 #include "session_manager.h"
-#include "screen_manager.h"
 #include "ui_manager.h"
-#include "ui_squareline.h"
-#include "ui_theme.h"
+#include "ui_sound.h"
+
+#define LAUNCHER_SCREEN_WIDTH 410
+#define LAUNCHER_SCREEN_HEIGHT 502
+#define LAUNCHER_SIDE_PADDING 14
+#define LAUNCHER_TOP_PADDING 62
+#define LAUNCHER_BOTTOM_PADDING 16
+#define LAUNCHER_CONTAINER_WIDTH (LAUNCHER_SCREEN_WIDTH - (LAUNCHER_SIDE_PADDING * 2))
+#define LAUNCHER_CONTAINER_HEIGHT \
+    (LAUNCHER_SCREEN_HEIGHT - LAUNCHER_TOP_PADDING - LAUNCHER_BOTTOM_PADDING)
+#define LAUNCHER_ITEM_HEIGHT 125
+#define LAUNCHER_ITEM_RADIUS 20
+#define LAUNCHER_ICON_SIZE 68
+#define LAUNCHER_TEXT_WIDTH 238
+
+typedef struct {
+    const char *icon;
+    const char *title;
+    uint32_t icon_bg_color;
+    app_id_t app_id;
+    bool enabled;
+} launcher_item_t;
+
+LV_FONT_DECLARE(ui_font_Title);
+LV_FONT_DECLARE(ui_font_Subtitle);
+LV_FONT_DECLARE(lv_font_montserrat_32);
 
 static lv_obj_t *screen;
-static lv_obj_t *status_label;
+static lv_obj_t *launcher_container;
 
-static lv_obj_t *create_tile(lv_obj_t *parent, const char *title, const char *subtitle,
-                             lv_coord_t col, lv_coord_t row)
+
+static const launcher_item_t LAUNCHER_ITEMS[] = {
+    {.icon = LV_SYMBOL_IMAGE, .title = "Watch Face", .icon_bg_color = 0x007AFF, .app_id = APP_ID_WATCHFACE, .enabled = true},
+    {.icon = LV_SYMBOL_SETTINGS, .title = "Settings", .icon_bg_color = 0x5856D6, .app_id = APP_ID_SETTINGS, .enabled = true},
+    {.icon = LV_SYMBOL_POWER, .title = "Diagnostics", .icon_bg_color = 0xFF453A, .app_id = APP_ID_DIAGNOSTICS, .enabled = true},
+    {.icon = LV_SYMBOL_VIDEO, .title = "Video Player", .icon_bg_color = 0x00C7BE, .app_id = APP_ID_VIDEOPLAYER, .enabled = true},
+    {.icon = "AI", .title = "XiaoZhi AI", .icon_bg_color = 0xFF2D55, .app_id = APP_ID_XIAOZHI, .enabled = false},
+    {.icon = LV_SYMBOL_AUDIO, .title = "Music", .icon_bg_color = 0xFF9500, .app_id = APP_ID_MAX, .enabled = false},
+    {.icon = LV_SYMBOL_DIRECTORY, .title = "Recorder", .icon_bg_color = 0x34C759, .app_id = APP_ID_MAX, .enabled = false},
+};
+
+static void launcher_item_event_cb(lv_event_t *e)
 {
-    lv_obj_t *button = lv_button_create(parent);
-    lv_obj_set_size(button, 156, 92);
-    lv_obj_align(button, LV_ALIGN_TOP_LEFT, col, row);
-
-    lv_obj_t *title_label = lv_label_create(button);
-    lv_label_set_text(title_label, title);
-    lv_obj_set_style_text_color(title_label, ui_theme_text_primary(), 0);
-    lv_obj_align(title_label, LV_ALIGN_TOP_LEFT, 0, 4);
-
-    lv_obj_t *subtitle_label = lv_label_create(button);
-    lv_obj_set_width(subtitle_label, 120);
-    lv_label_set_long_mode(subtitle_label, LV_LABEL_LONG_MODE_WRAP);
-    lv_label_set_text(subtitle_label, subtitle);
-    lv_obj_set_style_text_color(subtitle_label, ui_theme_text_secondary(), 0);
-    lv_obj_align(subtitle_label, LV_ALIGN_BOTTOM_LEFT, 0, -2);
-    return button;
+    const launcher_item_t *item = (const launcher_item_t *)lv_event_get_user_data(e);
+    if (item == NULL || !item->enabled) {
+        return;
+    }
+    ui_sound_try_play_tap();
+    app_manager_open(item->app_id, NULL);
 }
 
-static void launcher_refresh_status(void)
+static lv_obj_t *launcher_create_item(lv_obj_t *parent, const launcher_item_t *item)
 {
-    if (status_label == NULL) {
-        return;
-    }
-    platform_power_status_t power = {0};
-    session_status_t session = session_manager_get_status();
-    const bool battery_ok = battery_service_get(&power) == ESP_OK;
-    const size_t degraded = service_manager_degraded_count();
-    const size_t failed = service_manager_failed_count();
-    const char *battery_state = battery_ok ? (power.charging ? "charging" : "ready") : "off";
-    const char *session_state = "active";
-    switch (session.state) {
-    case SESSION_STATE_IDLE: session_state = "idle"; break;
-    case SESSION_STATE_DIM: session_state = "dim"; break;
-    case SESSION_STATE_SLEEP_REQUESTED: session_state = "sleep"; break;
-    case SESSION_STATE_ACTIVE: default: session_state = "active"; break;
+    // Create an item wrapper (non-clickable, layout-only)
+    lv_obj_t *wrapper = lv_obj_create(parent);
+    lv_obj_set_size(wrapper, 106, LAUNCHER_ITEM_HEIGHT);
+    lv_obj_set_style_bg_opa(wrapper, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(wrapper, 0, 0);
+    lv_obj_set_style_pad_all(wrapper, 0, 0);
+    lv_obj_clear_flag(wrapper, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(wrapper, LV_OBJ_FLAG_CLICKABLE);
+
+    // Set flex column layout for wrapper
+    lv_obj_set_layout(wrapper, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(wrapper, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(wrapper, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(wrapper, 6, 0); // 6px gap between circular button and label
+
+    // Circular Button
+    lv_obj_t *btn = lv_button_create(wrapper);
+    lv_obj_set_size(btn, LAUNCHER_ICON_SIZE, LAUNCHER_ICON_SIZE);
+    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(item->icon_bg_color), 0);
+    lv_obj_set_style_bg_opa(btn, item->enabled ? LV_OPA_COVER : LV_OPA_40, 0);
+    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+
+    // Icon label inside the button (using Montserrat 32px for large watchOS-like symbols!)
+    lv_obj_t *icon_label = lv_label_create(btn);
+    lv_label_set_text(icon_label, item->icon != NULL ? item->icon : "?");
+    lv_obj_set_style_text_color(icon_label, lv_color_hex(0xFFFFFFFF), 0);
+    lv_obj_set_style_text_font(icon_label, &lv_font_montserrat_32, 0);
+    lv_obj_center(icon_label);
+    lv_obj_remove_flag(icon_label, LV_OBJ_FLAG_CLICKABLE);
+
+    // Title label under the button
+    lv_obj_t *title = lv_label_create(wrapper);
+    lv_label_set_text(title, item->title);
+    lv_obj_set_width(title, 96);
+    lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(item->enabled ? 0xFFFFFFFF : 0x666666), 0);
+    lv_obj_set_style_text_font(title, &ui_font_Subtitle, 0);
+    lv_obj_remove_flag(title, LV_OBJ_FLAG_CLICKABLE);
+
+    if (item->enabled) {
+        lv_obj_add_event_cb(btn, launcher_item_event_cb, LV_EVENT_CLICKED, (void *)item);
+    } else {
+        lv_obj_add_state(btn, LV_STATE_DISABLED);
     }
 
-    if (!ui_manager_lock(200)) {
-        return;
-    }
-    lv_label_set_text_fmt(status_label,
-                          "Battery %s  Session %s  Services %u/%u",
-                          battery_state,
-                          session_state,
-                          (unsigned)degraded,
-                          (unsigned)failed);
-    lv_obj_set_style_text_color(status_label,
-                                failed > 0 ? ui_theme_danger() :
-                                degraded > 0 ? ui_theme_warning() :
-                                ui_theme_text_secondary(), 0);
-    ui_manager_unlock();
+    return wrapper;
+}
+
+static void launcher_page_anim_exec_cb(void *obj, int32_t value)
+{
+    lv_obj_set_style_translate_y((lv_obj_t *)obj, value, 0);
+}
+
+static void launcher_animate_container(void)
+{
+    lv_obj_set_style_opa(launcher_container, LV_OPA_COVER, 0);
+    lv_obj_set_style_translate_y(launcher_container, LAUNCHER_SCREEN_HEIGHT, 0);
+    lv_anim_delete(launcher_container, launcher_page_anim_exec_cb);
+
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, launcher_container);
+    lv_anim_set_exec_cb(&anim, launcher_page_anim_exec_cb);
+    lv_anim_set_values(&anim, LAUNCHER_SCREEN_HEIGHT, 0);
+    lv_anim_set_time(&anim, 180);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+    lv_anim_start(&anim);
 }
 
 static esp_err_t launcher_init(void)
 {
     if (!ui_manager_lock(1000)) return ESP_ERR_TIMEOUT;
-    if (ui_squareline_available()) {
-        screen = ui_squareline_create_screen(UI_SQUARELINE_SCREEN_LAUNCHER);
-        if (screen != NULL) {
-            status_label = NULL;
-            ui_squareline_launcher_setup();
-            ui_manager_unlock();
-            return ESP_OK;
-        }
+
+    // Create a custom watchOS styled screen
+    screen = ui_manager_create_screen();
+    lv_obj_set_style_bg_color(screen, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
+
+    // Title
+    lv_obj_t *title_label = lv_label_create(screen);
+    lv_label_set_text(title_label, "Apps");
+    lv_obj_set_style_text_color(title_label, lv_color_hex(0xFFFFFFFF), 0);
+    lv_obj_set_style_text_font(title_label, &ui_font_Title, 0);
+    lv_obj_align(title_label, LV_ALIGN_TOP_MID, 0, 18);
+
+    // App List Container (Flex Wrap Grid)
+    launcher_container = lv_obj_create(screen);
+    lv_obj_set_size(launcher_container, LAUNCHER_SCREEN_WIDTH, LAUNCHER_CONTAINER_HEIGHT);
+    lv_obj_align(launcher_container, LV_ALIGN_TOP_MID, 0, LAUNCHER_TOP_PADDING);
+    lv_obj_set_style_radius(launcher_container, 0, 0);
+    lv_obj_set_style_bg_opa(launcher_container, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(launcher_container, 0, 0);
+    
+    // Stagger layout with side paddings
+    lv_obj_set_style_pad_left(launcher_container, 24, 0);
+    lv_obj_set_style_pad_right(launcher_container, 24, 0);
+    lv_obj_set_style_pad_top(launcher_container, 8, 0);
+    lv_obj_set_style_pad_bottom(launcher_container, 20, 0);
+    
+    lv_obj_set_scroll_dir(launcher_container, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(launcher_container, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_flag(launcher_container, LV_OBJ_FLAG_SCROLL_MOMENTUM);
+    lv_obj_add_flag(launcher_container, LV_OBJ_FLAG_SCROLL_ELASTIC);
+    lv_obj_remove_flag(launcher_container, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+
+    lv_obj_set_layout(launcher_container, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(launcher_container, LV_FLEX_FLOW_ROW_WRAP); // Enable wrap for grid
+    lv_obj_set_flex_align(launcher_container, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_row(launcher_container, 28, 0); // Increased vertical gap between rows
+    lv_obj_set_style_pad_column(launcher_container, 20, 0); // Horizontal gap between columns
+
+    // Populate apps in grid
+    size_t count = sizeof(LAUNCHER_ITEMS) / sizeof(LAUNCHER_ITEMS[0]);
+    for (size_t i = 0; i < count; ++i) {
+        (void)launcher_create_item(launcher_container, &LAUNCHER_ITEMS[i]);
     }
 
-    screen = ui_manager_create_screen();
-
-    lv_obj_t *title = lv_label_create(screen);
-    lv_label_set_text(title, "Launcher");
-    lv_obj_set_style_text_color(title, ui_theme_text_primary(), 0);
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 24, 22);
-
-    status_label = lv_label_create(screen);
-    lv_obj_set_width(status_label, 320);
-    lv_label_set_long_mode(status_label, LV_LABEL_LONG_MODE_CLIP);
-    lv_obj_set_style_text_color(status_label, ui_theme_text_secondary(), 0);
-    lv_obj_align(status_label, LV_ALIGN_TOP_LEFT, 24, 48);
-
-    lv_obj_t *watchface_tile = create_tile(screen, "WatchFace", "Home screen and live status", 24, 86);
-    lv_obj_t *settings_tile = create_tile(screen, "Settings", "Display, power and services", 190, 86);
-    lv_obj_t *diagnostics_tile = create_tile(screen, "Diagnostics", "Runtime tests and board validation", 24, 190);
-    lv_obj_t *health_tile = create_tile(screen, "Service Health", "Inspect recovery states in Settings", 190, 190);
-
-    ui_squareline_bind_open_app(watchface_tile, APP_ID_WATCHFACE);
-    ui_squareline_bind_open_app(settings_tile, APP_ID_SETTINGS);
-    ui_squareline_bind_open_app(diagnostics_tile, APP_ID_DIAGNOSTICS);
-    ui_squareline_bind_open_app(health_tile, APP_ID_SETTINGS);
     ui_manager_unlock();
     return ESP_OK;
 }
@@ -109,7 +188,10 @@ static esp_err_t launcher_init(void)
 static esp_err_t launcher_enter(void *param)
 {
     (void)param;
-    launcher_refresh_status();
+    if (ui_manager_lock(200)) {
+        launcher_animate_container();
+        ui_manager_unlock();
+    }
     return screen_manager_show(screen);
 }
 

@@ -35,7 +35,7 @@ static void configure_watchface(void);
 static void configure_launcher(void);
 static const char *weekday_name(unsigned day, unsigned month, unsigned year);
 static void create_watchface_swipe_layer(lv_obj_t *parent);
-static void create_launcher_swipe_layer(lv_obj_t *parent);
+static void create_launcher_swipe_layer(lv_obj_t *parent) __attribute__((unused));
 static void attach_swipe_handler(lv_obj_t *obj, swipe_context_t *ctx);
 static void create_page_indicator(lv_obj_t *parent, bool launcher_active);
 static void watchface_swipe_cb(lv_event_t *event);
@@ -275,7 +275,7 @@ static void create_watchface_swipe_layer(lv_obj_t *parent)
     lv_obj_move_foreground(layer);
 }
 
-static void create_launcher_swipe_layer(lv_obj_t *parent)
+static void __attribute__((unused)) create_launcher_swipe_layer(lv_obj_t *parent)
 {
     if (parent == NULL) {
         return;
@@ -391,8 +391,7 @@ void ui_squareline_watchface_set_time(unsigned hour, unsigned minute, unsigned d
     if (ui_label_hour_1 != NULL) {
         const unsigned tens = (hour / 10U) % 10U;
         lv_label_set_text_fmt(ui_label_hour_1, "%u", tens);
-        lv_obj_set_style_opa(ui_label_hour_1, tens > 0U ? LV_OPA_COVER : LV_OPA_TRANSP,
-                             LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_opa(ui_label_hour_1, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
     }
     if (ui_label_hour_2 != NULL) {
         lv_label_set_text_fmt(ui_label_hour_2, "%u", hour % 10U);

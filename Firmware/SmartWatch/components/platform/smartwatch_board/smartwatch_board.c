@@ -25,9 +25,9 @@ static smartwatch_board_status_t status;
 static QueueHandle_t button_queue;
 static QueueHandle_t power_event_queue;
 
-#define SMARTWATCH_DISPLAY_TARGET_BUFFER_LINES 80
+#define SMARTWATCH_DISPLAY_TARGET_BUFFER_LINES 180
 #define SMARTWATCH_DISPLAY_DOUBLE_BUFFER       1
-#define SMARTWATCH_DISPLAY_BOUNCE_LINES        40
+#define SMARTWATCH_DISPLAY_BOUNCE_LINES        60
 
 #define SMARTWATCH_TOUCH_WAKE_GPIO BSP_LCD_TOUCH_INT
 
@@ -253,7 +253,7 @@ esp_err_t smartwatch_board_init(const smartwatch_board_config_t *config)
     if (config->init_display) {
         ESP_LOGI(TAG, "Initializing display/LVGL");
         lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-        lvgl_cfg.task_priority = 5;
+        lvgl_cfg.task_priority = 6;
         lvgl_cfg.task_affinity = SMARTWATCH_CORE_WORKER;
 
         const bsp_display_cfg_t display_cfg = {
@@ -263,7 +263,7 @@ esp_err_t smartwatch_board_init(const smartwatch_board_config_t *config)
             .trans_size = BSP_LCD_H_RES * SMARTWATCH_DISPLAY_BOUNCE_LINES,
             .flags = {
                 .buff_dma = true,
-                .buff_spiram = false,
+                .buff_spiram = true,
             },
         };
 

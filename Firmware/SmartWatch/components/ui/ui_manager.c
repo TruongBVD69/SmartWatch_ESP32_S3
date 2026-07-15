@@ -5,12 +5,18 @@
 #include "ui_squareline.h"
 #include "ui_theme.h"
 
+static bool perf_monitor_initialized;
+
 esp_err_t ui_init(void)
 {
     if (!platform_display_is_ready()) return ESP_ERR_INVALID_STATE;
     if (!platform_display_lock(1000)) return ESP_ERR_TIMEOUT;
     ui_theme_init();
     esp_err_t err = ui_squareline_init();
+    if (err == ESP_OK && !perf_monitor_initialized) {
+        lv_sysmon_show_performance(NULL);
+        perf_monitor_initialized = true;
+    }
     platform_display_unlock();
     return err;
 }

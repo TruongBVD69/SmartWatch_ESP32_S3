@@ -2,6 +2,7 @@
 
 #include "app_manager.h"
 #include "esp_task_wdt.h"
+#include "esp_timer.h"
 #include "event_bus.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -15,13 +16,39 @@ enum {
 
 static void route_input(const platform_input_event_t *input)
 {
+    static int64_t last_boot_click_us = 0;
+
     if (input->action == PLATFORM_INPUT_CLICK) {
         if (input->input == PLATFORM_INPUT_BOOT) {
+            int64_t now_us = esp_timer_get_time();
+            int64_t diff_ms = (now_us - last_boot_click_us) / 1000;
+            last_boot_click_us = now_us;
+
+            if (diff_ms > 0 && diff_ms < 400) {
+                // Double click BOOT: Return to launcher immediately
+                last_boot_click_us = 0;
+                app_manager_open(APP_ID_LAUNCHER, NULL);
+                return;
+            }
+
+            // Single click BOOT:
+            // 1. If in settings app, let it handle subpage back transition
+            if (app_manager_current() != NULL && app_manager_current()->id == APP_ID_SETTINGS) {
+                extern bool settings_app_handle_back(void);
+                if (settings_app_handle_back()) {
+                    return; // consumed
+                }
+            } else if (app_manager_current() != NULL && app_manager_current()->id == APP_ID_VIDEOPLAYER) {
+                extern bool videoplayer_app_handle_back(void);
+                if (videoplayer_app_handle_back()) {
+                    return; // consumed
+                }
+            }
+
+            // 2. Default back transition to Watchface (not returning to launcher immediately)
             if (app_manager_current() != NULL &&
                 app_manager_current()->id == APP_ID_WATCHFACE) {
                 app_manager_open(APP_ID_LAUNCHER, NULL);
-            } else if (app_manager_can_go_back()) {
-                app_manager_back();
             } else {
                 app_manager_open_root(APP_ID_WATCHFACE, NULL);
             }
@@ -53,7 +80,7 @@ static void input_task(void *arg)
                 .action = input.action,
                 .duration_ms = input.duration_ms,
             };
-            event_bus_publish(EVENT_UI_ACTION, &event, sizeof(event), 100);
+            event_bus_publish(EVENT_UI_ACTION, &event, sizeof(event), 0);
             bool consumed = session_manager_handle_input(&input);
             if (!consumed) {
                 route_input(&input);

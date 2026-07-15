@@ -13,12 +13,16 @@
 
 static const char *TAG = "sensor_service";
 enum {
-    SMARTWATCH_CORE_WORKER = 1,
+    SMARTWATCH_CORE_SYSTEM = 0,
 };
 static platform_imu_sample_t latest;
 static bool ready;
 static TaskHandle_t sensor_task_handle;
 static portMUX_TYPE sensor_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t last_event_publish_ms;
+static uint32_t last_published_step_count;
+static uint8_t last_published_confidence;
+static bool last_published_walking;
 
 #define SENSOR_SAMPLE_PERIOD_MS             40
 #define STEP_INTERVAL_MIN_MS                220
@@ -33,7 +37,8 @@ static portMUX_TYPE sensor_lock = portMUX_INITIALIZER_UNLOCKED;
 #define STEP_VALLEY_THRESHOLD_MIN           0.018f
 #define STEP_GYRO_GATE_DPS                  7.0f
 #define STEP_ACTIVITY_GATE                  0.025f
-#define SENSOR_DEBUG_LOG_PERIOD_MS          1000
+#define SENSOR_EVENT_PERIOD_MS              500
+#define SENSOR_DEBUG_LOG_PERIOD_MS          10000
 
 typedef struct {
     bool initialized;
@@ -287,7 +292,16 @@ static void sensor_task(void *arg)
             const uint8_t confidence = pedometer.confidence;
             const bool walking = pedometer.walking;
             taskEXIT_CRITICAL(&sensor_lock);
-            event_bus_publish(EVENT_SENSOR_UPDATED, &event, sizeof(event), 100);
+            const bool state_changed = step_count != last_published_step_count ||
+                                       confidence != last_published_confidence ||
+                                       walking != last_published_walking;
+            if (state_changed || (now_ms - last_event_publish_ms) >= SENSOR_EVENT_PERIOD_MS) {
+                event_bus_publish(EVENT_SENSOR_UPDATED, &event, sizeof(event), 0);
+                last_event_publish_ms = now_ms;
+                last_published_step_count = step_count;
+                last_published_confidence = confidence;
+                last_published_walking = walking;
+            }
             if ((now_ms - last_debug_log_ms) >= SENSOR_DEBUG_LOG_PERIOD_MS) {
                 last_debug_log_ms = now_ms;
                 LOGI(TAG, "Motion: acc=%.03fg gyro=%.2f step=%lu cad=%u conf=%u walk=%d temp=%.1fC",
@@ -309,6 +323,10 @@ static void sensor_task(void *arg)
 static esp_err_t sensor_init(void)
 {
     memset(&pedometer, 0, sizeof(pedometer));
+    last_event_publish_ms = 0;
+    last_published_step_count = 0;
+    last_published_confidence = 0;
+    last_published_walking = false;
     ready = platform_imu_read(&latest) == ESP_OK;
     return ESP_OK;
 }
@@ -319,7 +337,7 @@ static esp_err_t sensor_start(void)
         return ESP_OK;
     }
     return xTaskCreatePinnedToCore(sensor_task, "sensor", 3072, NULL, 4, &sensor_task_handle,
-                                   SMARTWATCH_CORE_WORKER) == pdPASS
+                                   SMARTWATCH_CORE_SYSTEM) == pdPASS
                ? ESP_OK : ESP_ERR_NO_MEM;
 }
 

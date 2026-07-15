@@ -2,6 +2,7 @@
 
 #include "bsp/esp32_s3_touch_amoled_2_06.h"
 #include "esp_check.h"
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -83,6 +84,10 @@ cleanup:
 
 esp_err_t smartwatch_board_audio_stop(void)
 {
+    // Silence i2s_common error logs temporarily to ignore I2S double-disable warnings
+    esp_log_level_t old_level = esp_log_level_get("i2s_common");
+    esp_log_level_set("i2s_common", ESP_LOG_NONE);
+
     ESP_RETURN_ON_ERROR(audio_lock(), "smartwatch_audio", "Audio lock failed");
     esp_err_t result = ESP_OK;
     if (microphone_open && esp_codec_dev_close(microphone) != ESP_CODEC_DEV_OK) {
@@ -99,6 +104,10 @@ esp_err_t smartwatch_board_audio_stop(void)
     speaker = NULL;
     microphone = NULL;
     xSemaphoreGive(audio_mutex);
+
+    // Restore I2S logging level
+    esp_log_level_set("i2s_common", old_level);
+
     return result;
 }
 

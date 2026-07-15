@@ -1,6 +1,6 @@
 #include "app_manager.h"
 #include "apps.h"
-#include "boot_sound.h"
+#include "ui_sound.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_task_wdt.h"
@@ -24,12 +24,13 @@ void app_main(void)
         }
     }
 
+    esp_log_level_set("co5300_spi", ESP_LOG_NONE);
     esp_err_t err = platform_init();
     if (err == ESP_OK) err = kernel_init();
     if (err == ESP_OK) err = services_init();
     if (err == ESP_OK) err = ui_init();
     if (err == ESP_OK) err = ui_manager_show_boot_screen(BOOT_TEXT, 600);
-    if (err == ESP_OK) boot_sound_try_play();
+    if (err == ESP_OK) ui_sound_play_boot();
     if (err == ESP_OK) vTaskDelay(pdMS_TO_TICKS(900));
     if (err == ESP_OK) err = apps_init();
     if (err == ESP_OK) err = app_manager_start(APP_ID_WATCHFACE);

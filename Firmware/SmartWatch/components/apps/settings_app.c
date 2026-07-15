@@ -1,6 +1,7 @@
 #include "settings_app.h"
 
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 
 #include "app_manager.h"
@@ -81,6 +82,15 @@ typedef enum {
     SETTINGS_ACTION_SYSTEM_OPEN_WATCHFACE,
 } settings_action_t;
 
+typedef enum {
+    SETTINGS_INTERACT_PAGE = 0,
+    SETTINGS_INTERACT_SLIDER,
+    SETTINGS_INTERACT_ROLLER,
+    SETTINGS_INTERACT_TOGGLE,
+    SETTINGS_INTERACT_BUTTON,
+    SETTINGS_INTERACT_INFO,
+} settings_interact_t;
+
 typedef struct {
     const char *icon;
     const char *title;
@@ -88,17 +98,29 @@ typedef struct {
     void (*callback)(lv_event_t *);
     settings_page_t target_page;
     settings_action_t action;
+    uint32_t icon_bg_color;
+    settings_interact_t interact;
 } settings_item_t;
 
 static const char *TAG = "settings_app";
 LV_FONT_DECLARE(ui_font_Title);
 LV_FONT_DECLARE(ui_font_Subtitle);
+LV_FONT_DECLARE(lv_font_montserrat_14);
 
 static lv_obj_t *screen;
 static lv_obj_t *title_label;
 static lv_obj_t *back_button;
 static lv_obj_t *back_label;
 static lv_obj_t *settings_container;
+
+// OSD notification
+static lv_obj_t *osd_bg = NULL;
+static lv_obj_t *osd_label = NULL;
+static lv_timer_t *osd_timer = NULL;
+
+// Overlay for slider/roller
+static lv_obj_t *overlay_container = NULL;
+static settings_action_t overlay_action = SETTINGS_ACTION_NONE;
 static settings_page_t current_page = SETTINGS_MAIN;
 
 static char display_brightness_value[24];
@@ -127,10 +149,19 @@ static void settings_show_sound(void);
 static void settings_show_power(void);
 static void settings_show_system(void);
 static void settings_show_about(void);
+static void settings_show_items(settings_page_t page, const settings_item_t *items, size_t count);
+static uint32_t settings_get_pref_u32(const char *key, uint32_t default_value);
+static void settings_set_pref_u32(const char *key, uint32_t value);
+static const char *settings_language_name(uint32_t language);
+static void settings_normalize_session_config(session_config_t *config);
+static esp_err_t settings_apply_session_config(session_config_t *config);
+static void settings_show_current_page(void);
+static void settings_apply_audio_preferences(void);
+static void settings_update_toggle_row(lv_obj_t *button, bool is_on, const char *subtitle);
 
 static void settings_page_anim_exec_cb(void *obj, int32_t value)
 {
-    lv_obj_set_style_opa((lv_obj_t *)obj, (lv_opa_t)value, 0);
+    lv_obj_set_style_translate_x((lv_obj_t *)obj, value, 0);
 }
 
 static void settings_page_title(settings_page_t page)
@@ -153,16 +184,16 @@ static void settings_update_back_button(void)
     if (back_label == NULL) {
         return;
     }
-    lv_label_set_text(back_label, current_page == SETTINGS_MAIN ? LV_SYMBOL_LEFT : "Back");
+    lv_label_set_text(back_label, "< Back");
 }
 
 static void settings_apply_screen_style(void)
 {
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0x05070B), 0);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
     lv_obj_clear_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_set_style_text_color(title_label, lv_color_hex(0xF5F7FA), 0);
+    lv_obj_set_style_text_color(title_label, lv_color_hex(0xFFFFFFFF), 0);
     lv_obj_set_style_text_font(title_label, &ui_font_Title, 0);
     lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(title_label, LV_ALIGN_TOP_MID, 0, 18);
@@ -170,17 +201,17 @@ static void settings_apply_screen_style(void)
 
 static void settings_style_back_button(void)
 {
-    lv_obj_set_size(back_button, 84, 36);
-    lv_obj_align(back_button, LV_ALIGN_TOP_LEFT, SETTINGS_SIDE_PADDING, 10);
+    lv_obj_set_size(back_button, 72, 34);
+    lv_obj_align(back_button, LV_ALIGN_TOP_LEFT, SETTINGS_SIDE_PADDING + 22, 14);
     lv_obj_remove_flag(back_button, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_radius(back_button, 18, 0);
-    lv_obj_set_style_bg_color(back_button, lv_color_hex(0x151B24), 0);
-    lv_obj_set_style_bg_opa(back_button, LV_OPA_90, 0);
+    lv_obj_set_style_radius(back_button, 17, 0);
+    lv_obj_set_style_bg_color(back_button, lv_color_hex(0x1C1C1E), 0);
+    lv_obj_set_style_bg_opa(back_button, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(back_button, 0, 0);
     lv_obj_set_style_shadow_width(back_button, 0, 0);
 
-    lv_obj_set_style_text_color(back_label, lv_color_hex(0xF5F7FA), 0);
-    lv_obj_set_style_text_font(back_label, &ui_font_Title, 0);
+    lv_obj_set_style_text_color(back_label, lv_color_hex(0xFFFFFFFF), 0);
+    lv_obj_set_style_text_font(back_label, &ui_font_Subtitle, 0);
     lv_obj_center(back_label);
 }
 
@@ -188,14 +219,13 @@ static void settings_style_container(void)
 {
     lv_obj_set_size(settings_container, SETTINGS_CONTAINER_WIDTH, SETTINGS_CONTAINER_HEIGHT);
     lv_obj_align(settings_container, LV_ALIGN_TOP_MID, 0, SETTINGS_TOP_PADDING);
-    lv_obj_set_style_radius(settings_container, 24, 0);
-    lv_obj_set_style_bg_color(settings_container, lv_color_hex(0x090D13), 0);
-    lv_obj_set_style_bg_opa(settings_container, LV_OPA_90, 0);
+    lv_obj_set_style_radius(settings_container, 0, 0);
+    lv_obj_set_style_bg_opa(settings_container, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(settings_container, 0, 0);
-    lv_obj_set_style_pad_left(settings_container, 10, 0);
-    lv_obj_set_style_pad_right(settings_container, 10, 0);
-    lv_obj_set_style_pad_top(settings_container, 10, 0);
-    lv_obj_set_style_pad_bottom(settings_container, 10, 0);
+    lv_obj_set_style_pad_left(settings_container, 0, 0);
+    lv_obj_set_style_pad_right(settings_container, 0, 0);
+    lv_obj_set_style_pad_top(settings_container, 4, 0);
+    lv_obj_set_style_pad_bottom(settings_container, 20, 0);
     lv_obj_set_scroll_dir(settings_container, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(settings_container, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_flag(settings_container, LV_OBJ_FLAG_SCROLL_MOMENTUM);
@@ -237,7 +267,7 @@ static lv_obj_t *settings_create_item(lv_obj_t *parent, const settings_item_t *i
     lv_obj_set_height(button, SETTINGS_ITEM_HEIGHT);
     lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_radius(button, SETTINGS_ITEM_RADIUS, 0);
-    lv_obj_set_style_bg_color(button, lv_color_hex(0x151B24), 0);
+    lv_obj_set_style_bg_color(button, lv_color_hex(0x1C1C1E), 0);
     lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(button, 0, 0);
     lv_obj_set_style_shadow_width(button, 0, 0);
@@ -250,44 +280,94 @@ static lv_obj_t *settings_create_item(lv_obj_t *parent, const settings_item_t *i
     lv_obj_set_size(icon_badge, SETTINGS_ICON_SIZE, SETTINGS_ICON_SIZE);
     lv_obj_align(icon_badge, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_set_style_radius(icon_badge, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(icon_badge, lv_color_hex(0x222B37), 0);
+    lv_obj_set_style_bg_color(icon_badge, lv_color_hex(item->icon_bg_color != 0 ? item->icon_bg_color : 0x8E8E93), 0);
     lv_obj_set_style_bg_opa(icon_badge, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(icon_badge, 0, 0);
     lv_obj_clear_flag(icon_badge, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(icon_badge, LV_OBJ_FLAG_CLICKABLE);
 
     lv_obj_t *icon_label = lv_label_create(icon_badge);
     lv_label_set_text(icon_label, item->icon != NULL ? item->icon : "?");
-    lv_obj_set_style_text_color(icon_label, lv_color_hex(0xF5F7FA), 0);
-    lv_obj_set_style_text_font(icon_label, &ui_font_Title, 0);
+    lv_obj_set_style_text_color(icon_label, lv_color_hex(0xFFFFFFFF), 0);
+    lv_obj_set_style_text_font(icon_label, &lv_font_montserrat_14, 0);
     lv_obj_center(icon_label);
+    lv_obj_remove_flag(icon_label, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t *title = lv_label_create(button);
+    const bool has_subtitle = (item->subtitle != NULL && item->subtitle[0] != '\0');
+
+    // Create a text container to stack title and subtitle vertically using Flexbox
+    lv_obj_t *text_container = lv_obj_create(button);
+    lv_obj_set_size(text_container, SETTINGS_TEXT_WIDTH, LV_SIZE_CONTENT);
+    lv_obj_align(text_container, LV_ALIGN_LEFT_MID, 52, 0);
+    lv_obj_set_style_bg_opa(text_container, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(text_container, 0, 0);
+    lv_obj_set_style_pad_all(text_container, 0, 0);
+    lv_obj_clear_flag(text_container, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(text_container, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_set_layout(text_container, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(text_container, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(text_container, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_row(text_container, 4, 0); // 4px space between title and subtitle
+
+    lv_obj_t *title = lv_label_create(text_container);
     lv_label_set_text(title, item->title);
-    lv_obj_set_width(title, SETTINGS_TEXT_WIDTH);
+    lv_obj_set_width(title, lv_pct(100));
     lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
-    lv_obj_align(title, LV_ALIGN_LEFT_MID, 52, item->subtitle != NULL ? -13 : 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(0xF5F7FA), 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFFFF), 0);
     lv_obj_set_style_text_font(title, &ui_font_Title, 0);
     lv_obj_set_style_text_letter_space(title, 0, 0);
 
-    if (item->subtitle != NULL && item->subtitle[0] != '\0') {
-        lv_obj_t *subtitle = lv_label_create(button);
+    if (has_subtitle) {
+        lv_obj_t *subtitle = lv_label_create(text_container);
         lv_label_set_text(subtitle, item->subtitle);
-        lv_obj_set_width(subtitle, SETTINGS_TEXT_WIDTH);
+        lv_obj_set_width(subtitle, lv_pct(100));
         lv_label_set_long_mode(subtitle, LV_LABEL_LONG_DOT);
-        lv_obj_align(subtitle, LV_ALIGN_LEFT_MID, 52, 14);
-        lv_obj_set_style_text_color(subtitle, lv_color_hex(0x90A0B8), 0);
+        lv_obj_set_style_text_color(subtitle, lv_color_hex(0x9A9A9A), 0);
         lv_obj_set_style_text_font(subtitle, &ui_font_Subtitle, 0);
         lv_obj_set_style_text_letter_space(subtitle, 0, 0);
     }
 
-    lv_obj_t *arrow = lv_label_create(button);
-    lv_label_set_text(arrow, ">");
-    lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, 0, 0);
-    lv_obj_set_style_text_color(arrow, lv_color_hex(0x90A0B8), 0);
-    lv_obj_set_style_text_font(arrow, &ui_font_Title, 0);
+    if (item->interact == SETTINGS_INTERACT_TOGGLE && item->callback != NULL) {
+        // Toggle switch on the right side
+        lv_obj_t *sw = lv_switch_create(button);
+        lv_obj_set_size(sw, 48, 26);
+        lv_obj_align(sw, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_set_style_bg_color(sw, lv_color_hex(0x3A3A3C), LV_PART_MAIN);
+        lv_obj_set_style_bg_color(sw, lv_color_hex(0x00C7BE), LV_PART_INDICATOR | LV_STATE_CHECKED);
+        lv_obj_set_style_bg_color(sw, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
+        lv_obj_set_style_pad_all(sw, -3, LV_PART_KNOB);
+        lv_obj_remove_flag(sw, LV_OBJ_FLAG_CLICKABLE); // button click handles it
 
-    if (item->callback != NULL) {
+        // Check initial state
+        bool is_on = false;
+        switch (item->action) {
+        case SETTINGS_ACTION_SOUND_BOOT:
+            is_on = settings_get_pref_u32(SETTINGS_KEY_BOOT_SOUND, SETTINGS_DEFAULT_BOOT_SOUND) != 0;
+            break;
+        case SETTINGS_ACTION_SOUND_TOUCH:
+            is_on = settings_get_pref_u32(SETTINGS_KEY_TOUCH_SOUND, SETTINGS_DEFAULT_TOUCH_SOUND) != 0;
+            break;
+        case SETTINGS_ACTION_SOUND_SILENT:
+            is_on = settings_get_pref_u32(SETTINGS_KEY_SILENT_MODE, SETTINGS_DEFAULT_SILENT_MODE) != 0;
+            break;
+        case SETTINGS_ACTION_SYSTEM_DEVELOPER_MODE:
+            is_on = settings_get_pref_u32(SETTINGS_KEY_DEVELOPER_MODE, SETTINGS_DEFAULT_DEVELOPER_MODE) != 0;
+            break;
+        default: break;
+        }
+        if (is_on) {
+            lv_obj_add_state(sw, LV_STATE_CHECKED);
+        }
+
+        lv_obj_add_event_cb(button, item->callback, LV_EVENT_CLICKED, (void *)item);
+    } else if (item->callback != NULL) {
+        lv_obj_t *arrow = lv_label_create(button);
+        lv_label_set_text(arrow, LV_SYMBOL_RIGHT);
+        lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_set_style_text_color(arrow, lv_color_hex(0x55555A), 0);
+        lv_obj_set_style_text_font(arrow, &lv_font_montserrat_14, 0);
+
         lv_obj_add_event_cb(button, item->callback, LV_EVENT_CLICKED, (void *)item);
     }
 
@@ -296,16 +376,295 @@ static lv_obj_t *settings_create_item(lv_obj_t *parent, const settings_item_t *i
 
 static void settings_animate_container(void)
 {
-    lv_obj_set_style_opa(settings_container, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_opa(settings_container, LV_OPA_COVER, 0);
+    lv_obj_set_style_translate_x(settings_container, SETTINGS_SCREEN_WIDTH, 0);
     lv_anim_delete(settings_container, settings_page_anim_exec_cb);
 
     lv_anim_t anim;
     lv_anim_init(&anim);
     lv_anim_set_var(&anim, settings_container);
     lv_anim_set_exec_cb(&anim, settings_page_anim_exec_cb);
-    lv_anim_set_values(&anim, LV_OPA_TRANSP, LV_OPA_COVER);
+    lv_anim_set_values(&anim, SETTINGS_SCREEN_WIDTH, 0);
     lv_anim_set_time(&anim, SETTINGS_PAGE_ANIM_MS);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
     lv_anim_start(&anim);
+}
+
+// ─── OSD Notification ───────────────────────────────────────────
+
+static void osd_hide_cb(lv_timer_t *timer)
+{
+    if (osd_bg) lv_obj_add_flag(osd_bg, LV_OBJ_FLAG_HIDDEN);
+    lv_timer_del(timer);
+    osd_timer = NULL;
+}
+
+static void settings_show_osd(const char *fmt, ...)
+{
+    if (!osd_label) return;
+    char buf[64];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+
+    lv_label_set_text(osd_label, buf);
+    lv_obj_remove_flag(osd_bg, LV_OBJ_FLAG_HIDDEN);
+
+    if (osd_timer) {
+        lv_timer_reset(osd_timer);
+    } else {
+        osd_timer = lv_timer_create(osd_hide_cb, 1500, NULL);
+        lv_timer_set_repeat_count(osd_timer, 1);
+    }
+}
+
+// ─── Overlay close ──────────────────────────────────────────────
+
+static void settings_show_current_page(void);
+
+static void overlay_close_cb(lv_event_t *e)
+{
+    if (overlay_container) {
+        lv_obj_add_flag(overlay_container, LV_OBJ_FLAG_HIDDEN);
+    }
+    overlay_action = SETTINGS_ACTION_NONE;
+    settings_show_current_page();
+}
+
+// ─── Slider overlay ─────────────────────────────────────────────
+
+static void slider_changed_cb(lv_event_t *e)
+{
+    lv_obj_t *slider = lv_event_get_target(e);
+    int32_t val = lv_slider_get_value(slider);
+    lv_obj_t *val_label = (lv_obj_t *)lv_event_get_user_data(e);
+
+    session_config_t cfg = session_manager_get_config();
+
+    switch (overlay_action) {
+    case SETTINGS_ACTION_DISPLAY_ACTIVE_BRIGHTNESS:
+        cfg.active_brightness = (uint8_t)val;
+        settings_normalize_session_config(&cfg);
+        session_manager_set_config(&cfg);
+        settings_show_osd("Brightness: %d%%", val);
+        break;
+    case SETTINGS_ACTION_DISPLAY_DIM_BRIGHTNESS:
+        cfg.dim_brightness = (uint8_t)val;
+        settings_normalize_session_config(&cfg);
+        session_manager_set_config(&cfg);
+        settings_show_osd("Dim: %d%%", val);
+        break;
+    case SETTINGS_ACTION_SOUND_VOLUME: {
+        settings_set_pref_u32(SETTINGS_KEY_SOUND_VOLUME, (uint32_t)val);
+        const bool silent_mode = settings_get_pref_u32(SETTINGS_KEY_SILENT_MODE,
+                                                       SETTINGS_DEFAULT_SILENT_MODE) != 0U;
+        (void)audio_service_set_volume(silent_mode ? 0.0f : (float)val);
+        settings_show_osd("Volume: %d%%", val);
+        break;
+    }
+    case SETTINGS_ACTION_SOUND_MIC_GAIN:
+        settings_set_pref_u32(SETTINGS_KEY_MIC_GAIN_DB, (uint32_t)val);
+        audio_service_set_input_gain((float)val);
+        settings_show_osd("Mic Gain: %d dB", val);
+        break;
+    default:
+        break;
+    }
+
+    if (val_label) {
+        char buf[16];
+        const char *value_fmt = "%d";
+        switch (overlay_action) {
+        case SETTINGS_ACTION_DISPLAY_ACTIVE_BRIGHTNESS:
+        case SETTINGS_ACTION_DISPLAY_DIM_BRIGHTNESS:
+        case SETTINGS_ACTION_SOUND_VOLUME:
+            value_fmt = "%d%%";
+            break;
+        case SETTINGS_ACTION_SOUND_MIC_GAIN:
+            value_fmt = "%d dB";
+            break;
+        default:
+            break;
+        }
+        snprintf(buf, sizeof(buf), value_fmt, (int)val);
+        lv_label_set_text(val_label, buf);
+    }
+}
+
+static void settings_open_slider(const char *title, int32_t min_val, int32_t max_val,
+                                  int32_t cur_val, settings_action_t action)
+{
+    overlay_action = action;
+
+    if (!overlay_container) return;
+    lv_obj_clean(overlay_container);
+    lv_obj_remove_flag(overlay_container, LV_OBJ_FLAG_HIDDEN);
+
+    // Title
+    lv_obj_t *lbl = lv_label_create(overlay_container);
+    lv_label_set_text(lbl, title);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lbl, &ui_font_Title, 0);
+    lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, 40);
+
+    // Value label
+    lv_obj_t *val_label = lv_label_create(overlay_container);
+    char buf[16];
+    const char *value_fmt = "%d";
+    switch (action) {
+    case SETTINGS_ACTION_DISPLAY_ACTIVE_BRIGHTNESS:
+    case SETTINGS_ACTION_DISPLAY_DIM_BRIGHTNESS:
+    case SETTINGS_ACTION_SOUND_VOLUME:
+        value_fmt = "%d%%";
+        break;
+    case SETTINGS_ACTION_SOUND_MIC_GAIN:
+        value_fmt = "%d dB";
+        break;
+    default:
+        break;
+    }
+    snprintf(buf, sizeof(buf), value_fmt, (int)cur_val);
+    lv_label_set_text(val_label, buf);
+    lv_obj_set_style_text_color(val_label, lv_color_hex(0x00C7BE), 0);
+    lv_obj_set_style_text_font(val_label, &ui_font_Title, 0);
+    lv_obj_align(val_label, LV_ALIGN_CENTER, 0, -30);
+
+    // Slider
+    lv_obj_t *slider = lv_slider_create(overlay_container);
+    lv_obj_set_width(slider, SETTINGS_CONTAINER_WIDTH - 60);
+    lv_obj_set_height(slider, 10);
+    lv_obj_align(slider, LV_ALIGN_CENTER, 0, 20);
+    lv_slider_set_range(slider, min_val, max_val);
+    lv_slider_set_value(slider, cur_val, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(slider, lv_color_hex(0x3A3A3C), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(slider, lv_color_hex(0x00C7BE), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(slider, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
+    lv_obj_set_style_pad_all(slider, 8, LV_PART_KNOB);
+    lv_obj_add_event_cb(slider, slider_changed_cb, LV_EVENT_VALUE_CHANGED, val_label);
+
+    // Done button
+    lv_obj_t *done_btn = lv_button_create(overlay_container);
+    lv_obj_set_size(done_btn, 120, 44);
+    lv_obj_align(done_btn, LV_ALIGN_BOTTOM_MID, 0, -50);
+    lv_obj_set_style_radius(done_btn, 22, 0);
+    lv_obj_set_style_bg_color(done_btn, lv_color_hex(0x00C7BE), 0);
+    lv_obj_set_style_border_width(done_btn, 0, 0);
+    lv_obj_add_event_cb(done_btn, overlay_close_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *done_lbl = lv_label_create(done_btn);
+    lv_label_set_text(done_lbl, "Done");
+    lv_obj_set_style_text_color(done_lbl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(done_lbl, &ui_font_Title, 0);
+    lv_obj_center(done_lbl);
+}
+
+// ─── Roller overlay ─────────────────────────────────────────────
+
+typedef struct {
+    const uint32_t *values;
+    size_t count;
+    uint32_t divisor;
+} roller_ctx_t;
+
+static roller_ctx_t active_roller_ctx;
+
+static void roller_changed_cb(lv_event_t *e)
+{
+    lv_obj_t *roller = lv_event_get_target(e);
+    uint32_t idx = lv_roller_get_selected(roller);
+    if (idx >= active_roller_ctx.count) return;
+
+    uint32_t val = active_roller_ctx.values[idx];
+    session_config_t cfg = session_manager_get_config();
+
+    switch (overlay_action) {
+    case SETTINGS_ACTION_DISPLAY_DIM_TIMEOUT:
+        cfg.dim_timeout_ms = val;
+        settings_normalize_session_config(&cfg);
+        session_manager_set_config(&cfg);
+        settings_show_osd("Dim After: %lus", (unsigned long)(val / active_roller_ctx.divisor));
+        break;
+    case SETTINGS_ACTION_DISPLAY_SLEEP_TIMEOUT:
+        cfg.sleep_timeout_ms = val;
+        settings_normalize_session_config(&cfg);
+        session_manager_set_config(&cfg);
+        settings_show_osd("Screen Off: %lus", (unsigned long)(val / active_roller_ctx.divisor));
+        break;
+    case SETTINGS_ACTION_POWER_DEEP_SLEEP_TIMEOUT:
+        cfg.deep_sleep_timeout_ms = val;
+        settings_normalize_session_config(&cfg);
+        session_manager_set_config(&cfg);
+        settings_show_osd("Deep Sleep: %lum", (unsigned long)(val / active_roller_ctx.divisor));
+        break;
+    case SETTINGS_ACTION_SYSTEM_LANGUAGE:
+        settings_set_pref_u32(SETTINGS_KEY_LANGUAGE, val);
+        settings_show_osd("Language: %s", settings_language_name(val));
+        break;
+    default:
+        break;
+    }
+}
+
+static void settings_open_roller(const char *title, const char *options,
+                                  const uint32_t *values, size_t count,
+                                  uint32_t cur_val, settings_action_t action,
+                                  uint32_t divisor)
+{
+    overlay_action = action;
+    active_roller_ctx.values = values;
+    active_roller_ctx.count = count;
+    active_roller_ctx.divisor = divisor;
+
+    if (!overlay_container) return;
+    lv_obj_clean(overlay_container);
+    lv_obj_remove_flag(overlay_container, LV_OBJ_FLAG_HIDDEN);
+
+    // Title
+    lv_obj_t *lbl = lv_label_create(overlay_container);
+    lv_label_set_text(lbl, title);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lbl, &ui_font_Title, 0);
+    lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, 40);
+
+    // Roller
+    lv_obj_t *roller = lv_roller_create(overlay_container);
+    lv_roller_set_options(roller, options, LV_ROLLER_MODE_NORMAL);
+    lv_obj_set_width(roller, SETTINGS_CONTAINER_WIDTH - 60);
+    lv_roller_set_visible_row_count(roller, 3);
+    lv_obj_align(roller, LV_ALIGN_CENTER, 0, -10);
+    lv_obj_set_style_bg_color(roller, lv_color_hex(0x1C1C1E), LV_PART_MAIN);
+    lv_obj_set_style_text_color(roller, lv_color_hex(0x9A9A9A), LV_PART_MAIN);
+    lv_obj_set_style_text_font(roller, &ui_font_Title, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(roller, lv_color_hex(0x00C7BE), LV_PART_SELECTED);
+    lv_obj_set_style_text_color(roller, lv_color_hex(0xFFFFFF), LV_PART_SELECTED);
+    lv_obj_set_style_text_font(roller, &ui_font_Title, LV_PART_SELECTED);
+    lv_obj_set_style_border_width(roller, 0, LV_PART_MAIN);
+
+    // Select current value
+    for (size_t i = 0; i < count; i++) {
+        if (values[i] == cur_val) {
+            lv_roller_set_selected(roller, (uint32_t)i, LV_ANIM_OFF);
+            break;
+        }
+    }
+
+    lv_obj_add_event_cb(roller, roller_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    // Done button
+    lv_obj_t *done_btn = lv_button_create(overlay_container);
+    lv_obj_set_size(done_btn, 120, 44);
+    lv_obj_align(done_btn, LV_ALIGN_BOTTOM_MID, 0, -50);
+    lv_obj_set_style_radius(done_btn, 22, 0);
+    lv_obj_set_style_bg_color(done_btn, lv_color_hex(0x00C7BE), 0);
+    lv_obj_set_style_border_width(done_btn, 0, 0);
+    lv_obj_add_event_cb(done_btn, overlay_close_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *done_lbl = lv_label_create(done_btn);
+    lv_label_set_text(done_lbl, "Done");
+    lv_obj_set_style_text_color(done_lbl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(done_lbl, &ui_font_Title, 0);
+    lv_obj_center(done_lbl);
 }
 
 static void settings_begin_page(settings_page_t page)
@@ -368,20 +727,6 @@ static void settings_set_pref_u32(const char *key, uint32_t value)
     }
 }
 
-static uint32_t settings_cycle_u32(uint32_t current, const uint32_t *options, size_t count)
-{
-    if (options == NULL || count == 0) {
-        return current;
-    }
-
-    for (size_t i = 0; i < count; ++i) {
-        if (options[i] == current) {
-            return options[(i + 1U) % count];
-        }
-    }
-    return options[0];
-}
-
 static const char *settings_language_name(uint32_t language)
 {
     switch (language) {
@@ -413,6 +758,43 @@ static esp_err_t settings_apply_session_config(session_config_t *config)
 {
     settings_normalize_session_config(config);
     return session_manager_set_config(config);
+}
+
+static void settings_apply_audio_preferences(void)
+{
+    const bool silent_mode = settings_get_pref_u32(SETTINGS_KEY_SILENT_MODE,
+                                                   SETTINGS_DEFAULT_SILENT_MODE) != 0U;
+    const float volume = silent_mode ? 0.0f :
+        (float)settings_get_pref_u32(SETTINGS_KEY_SOUND_VOLUME, SETTINGS_DEFAULT_SOUND_VOLUME);
+    const float mic_gain = (float)settings_get_pref_u32(SETTINGS_KEY_MIC_GAIN_DB,
+                                                        SETTINGS_DEFAULT_MIC_GAIN_DB);
+
+    (void)audio_service_set_volume(volume);
+    (void)audio_service_set_input_gain(mic_gain);
+}
+
+static void settings_update_toggle_row(lv_obj_t *button, bool is_on, const char *subtitle)
+{
+    if (button == NULL) {
+        return;
+    }
+
+    lv_obj_t *text_container = lv_obj_get_child(button, 1);
+    if (text_container != NULL && subtitle != NULL) {
+        lv_obj_t *subtitle_label = lv_obj_get_child(text_container, 1);
+        if (subtitle_label != NULL) {
+            lv_label_set_text(subtitle_label, subtitle);
+        }
+    }
+
+    lv_obj_t *sw = lv_obj_get_child(button, 2);
+    if (sw != NULL) {
+        if (is_on) {
+            lv_obj_add_state(sw, LV_STATE_CHECKED);
+        } else {
+            lv_obj_remove_state(sw, LV_STATE_CHECKED);
+        }
+    }
 }
 
 static void settings_show_current_page(void)
@@ -448,60 +830,78 @@ static void settings_restore_defaults(void)
     settings_set_pref_u32(SETTINGS_KEY_MIC_GAIN_DB, SETTINGS_DEFAULT_MIC_GAIN_DB);
     settings_set_pref_u32(SETTINGS_KEY_LANGUAGE, SETTINGS_DEFAULT_LANGUAGE);
     settings_set_pref_u32(SETTINGS_KEY_DEVELOPER_MODE, SETTINGS_DEFAULT_DEVELOPER_MODE);
+    settings_apply_audio_preferences();
 }
 
 static void settings_handle_action(settings_action_t action)
 {
     session_config_t session_config = session_manager_get_config();
+    bool refresh_page = true;
 
     switch (action) {
-    case SETTINGS_ACTION_DISPLAY_ACTIVE_BRIGHTNESS: {
-        static const uint32_t options[] = {40U, 55U, 70U, 85U, 100U};
-        session_config.active_brightness = (uint8_t)settings_cycle_u32(
-            session_config.active_brightness, options, sizeof(options) / sizeof(options[0]));
-        (void)settings_apply_session_config(&session_config);
-        break;
-    }
-    case SETTINGS_ACTION_DISPLAY_DIM_BRIGHTNESS: {
-        static const uint32_t options[] = {5U, 10U, 15U, 20U, 30U};
-        session_config.dim_brightness = (uint8_t)settings_cycle_u32(
-            session_config.dim_brightness, options, sizeof(options) / sizeof(options[0]));
-        (void)settings_apply_session_config(&session_config);
-        break;
-    }
+    // ── Sliders ──
+    case SETTINGS_ACTION_DISPLAY_ACTIVE_BRIGHTNESS:
+        settings_open_slider("Brightness", 10, 100,
+                             session_config.active_brightness, action);
+        return;
+    case SETTINGS_ACTION_DISPLAY_DIM_BRIGHTNESS:
+        settings_open_slider("Dim Brightness", 1, 30,
+                             session_config.dim_brightness, action);
+        return;
+    case SETTINGS_ACTION_SOUND_VOLUME:
+        settings_open_slider("Volume", 0, 100,
+                             (int32_t)settings_get_pref_u32(SETTINGS_KEY_SOUND_VOLUME,
+                                                            SETTINGS_DEFAULT_SOUND_VOLUME), action);
+        return;
+    case SETTINGS_ACTION_SOUND_MIC_GAIN:
+        settings_open_slider("Mic Gain (dB)", 0, 36,
+                             (int32_t)settings_get_pref_u32(SETTINGS_KEY_MIC_GAIN_DB,
+                                                            SETTINGS_DEFAULT_MIC_GAIN_DB), action);
+        return;
+
+    // ── Rollers ──
     case SETTINGS_ACTION_DISPLAY_DIM_TIMEOUT: {
-        static const uint32_t options[] = {20000U, 30000U, 45000U, 60000U};
-        session_config.dim_timeout_ms = settings_cycle_u32(
-            session_config.dim_timeout_ms, options, sizeof(options) / sizeof(options[0]));
-        (void)settings_apply_session_config(&session_config);
-        break;
+        static const uint32_t opts[] = {20000U, 30000U, 45000U, 60000U};
+        settings_open_roller("Dim After", "20s\n30s\n45s\n60s",
+                             opts, 4, session_config.dim_timeout_ms, action, 1000);
+        return;
     }
     case SETTINGS_ACTION_DISPLAY_SLEEP_TIMEOUT: {
-        static const uint32_t options[] = {30000U, 45000U, 60000U, 90000U};
-        session_config.sleep_timeout_ms = settings_cycle_u32(
-            session_config.sleep_timeout_ms, options, sizeof(options) / sizeof(options[0]));
-        (void)settings_apply_session_config(&session_config);
+        static const uint32_t opts[] = {30000U, 45000U, 60000U, 90000U};
+        settings_open_roller("Screen Off After", "30s\n45s\n60s\n90s",
+                             opts, 4, session_config.sleep_timeout_ms, action, 1000);
+        return;
+    }
+    case SETTINGS_ACTION_POWER_DEEP_SLEEP_TIMEOUT: {
+        static const uint32_t opts[] = {120000U, 180000U, 300000U, 600000U, 900000U};
+        settings_open_roller("Deep Sleep After", "2 min\n3 min\n5 min\n10 min\n15 min",
+                             opts, 5, session_config.deep_sleep_timeout_ms, action, 60000);
+        return;
+    }
+    case SETTINGS_ACTION_SYSTEM_LANGUAGE: {
+        static const uint32_t opts[] = {0U, 1U};
+        settings_open_roller("Language", "English\nVietnamese",
+                             opts, 2, settings_get_pref_u32(SETTINGS_KEY_LANGUAGE,
+                                                            SETTINGS_DEFAULT_LANGUAGE),
+                             action, 1);
+        return;
+    }
+
+    // ── Toggles (with OSD) ──
+    case SETTINGS_ACTION_SOUND_BOOT: {
+        uint32_t next = !settings_get_pref_u32(SETTINGS_KEY_BOOT_SOUND, SETTINGS_DEFAULT_BOOT_SOUND);
+        settings_set_pref_u32(SETTINGS_KEY_BOOT_SOUND, next);
+        settings_show_osd("Boot Sound: %s", next ? "On" : "Off");
+        refresh_page = false;
         break;
     }
-    case SETTINGS_ACTION_SOUND_VOLUME: {
-        static const uint32_t options[] = {0U, 25U, 50U, 75U, 100U};
-        uint32_t next = settings_cycle_u32(settings_get_pref_u32(SETTINGS_KEY_SOUND_VOLUME,
-                                                                 SETTINGS_DEFAULT_SOUND_VOLUME),
-                                           options, sizeof(options) / sizeof(options[0]));
-        settings_set_pref_u32(SETTINGS_KEY_SOUND_VOLUME, next);
-        (void)audio_service_set_volume((float)next);
+    case SETTINGS_ACTION_SOUND_TOUCH: {
+        uint32_t next = !settings_get_pref_u32(SETTINGS_KEY_TOUCH_SOUND, SETTINGS_DEFAULT_TOUCH_SOUND);
+        settings_set_pref_u32(SETTINGS_KEY_TOUCH_SOUND, next);
+        settings_show_osd("Touch Sound: %s", next ? "On" : "Off");
+        refresh_page = false;
         break;
     }
-    case SETTINGS_ACTION_SOUND_BOOT:
-        settings_set_pref_u32(SETTINGS_KEY_BOOT_SOUND,
-                              !settings_get_pref_u32(SETTINGS_KEY_BOOT_SOUND,
-                                                     SETTINGS_DEFAULT_BOOT_SOUND));
-        break;
-    case SETTINGS_ACTION_SOUND_TOUCH:
-        settings_set_pref_u32(SETTINGS_KEY_TOUCH_SOUND,
-                              !settings_get_pref_u32(SETTINGS_KEY_TOUCH_SOUND,
-                                                     SETTINGS_DEFAULT_TOUCH_SOUND));
-        break;
     case SETTINGS_ACTION_SOUND_SILENT: {
         const uint32_t enabled = !settings_get_pref_u32(SETTINGS_KEY_SILENT_MODE,
                                                         SETTINGS_DEFAULT_SILENT_MODE);
@@ -509,42 +909,28 @@ static void settings_handle_action(settings_action_t action)
         (void)audio_service_set_volume(enabled ? 0.0f :
                                        (float)settings_get_pref_u32(SETTINGS_KEY_SOUND_VOLUME,
                                                                     SETTINGS_DEFAULT_SOUND_VOLUME));
+        settings_show_osd("Silent Mode: %s", enabled ? "On" : "Off");
+        refresh_page = false;
         break;
     }
-    case SETTINGS_ACTION_SOUND_MIC_GAIN: {
-        static const uint32_t options[] = {0U, 12U, 24U, 36U};
-        uint32_t next = settings_cycle_u32(settings_get_pref_u32(SETTINGS_KEY_MIC_GAIN_DB,
-                                                                 SETTINGS_DEFAULT_MIC_GAIN_DB),
-                                           options, sizeof(options) / sizeof(options[0]));
-        settings_set_pref_u32(SETTINGS_KEY_MIC_GAIN_DB, next);
-        (void)audio_service_set_input_gain((float)next);
+    case SETTINGS_ACTION_SYSTEM_DEVELOPER_MODE: {
+        uint32_t next = !settings_get_pref_u32(SETTINGS_KEY_DEVELOPER_MODE, SETTINGS_DEFAULT_DEVELOPER_MODE);
+        settings_set_pref_u32(SETTINGS_KEY_DEVELOPER_MODE, next);
+        settings_show_osd("Developer: %s", next ? "On" : "Off");
+        refresh_page = false;
         break;
     }
-    case SETTINGS_ACTION_POWER_DEEP_SLEEP_TIMEOUT: {
-        static const uint32_t options[] = {120000U, 180000U, 300000U, 600000U, 900000U};
-        session_config.deep_sleep_timeout_ms = settings_cycle_u32(
-            session_config.deep_sleep_timeout_ms, options, sizeof(options) / sizeof(options[0]));
-        (void)settings_apply_session_config(&session_config);
-        break;
-    }
+
+    // ── Buttons ──
     case SETTINGS_ACTION_POWER_RESTART:
         esp_restart();
         break;
     case SETTINGS_ACTION_POWER_SHUTDOWN:
         (void)session_manager_request_power_off();
         break;
-    case SETTINGS_ACTION_SYSTEM_LANGUAGE:
-        settings_set_pref_u32(SETTINGS_KEY_LANGUAGE,
-                              settings_get_pref_u32(SETTINGS_KEY_LANGUAGE,
-                                                    SETTINGS_DEFAULT_LANGUAGE) == 0U ? 1U : 0U);
-        break;
-    case SETTINGS_ACTION_SYSTEM_DEVELOPER_MODE:
-        settings_set_pref_u32(SETTINGS_KEY_DEVELOPER_MODE,
-                              !settings_get_pref_u32(SETTINGS_KEY_DEVELOPER_MODE,
-                                                     SETTINGS_DEFAULT_DEVELOPER_MODE));
-        break;
     case SETTINGS_ACTION_SYSTEM_FACTORY_RESET:
         settings_restore_defaults();
+        settings_show_osd("Defaults restored");
         break;
     case SETTINGS_ACTION_SYSTEM_OPEN_WATCHFACE:
         (void)app_manager_open(APP_ID_WATCHFACE, NULL);
@@ -554,7 +940,9 @@ static void settings_handle_action(settings_action_t action)
         break;
     }
 
-    settings_show_current_page();
+    if (refresh_page) {
+        settings_show_current_page();
+    }
 }
 
 static void settings_action_event(lv_event_t *event)
@@ -566,6 +954,41 @@ static void settings_action_event(lv_event_t *event)
     ui_sound_try_play_tap();
     ESP_LOGI(TAG, "Selected item: %s", item->title);
     settings_handle_action(item->action);
+
+    if (item->interact != SETTINGS_INTERACT_TOGGLE) {
+        return;
+    }
+
+    lv_obj_t *button = lv_event_get_target(event);
+    switch (item->action) {
+    case SETTINGS_ACTION_SOUND_BOOT:
+        settings_update_toggle_row(
+            button,
+            settings_get_pref_u32(SETTINGS_KEY_BOOT_SOUND, SETTINGS_DEFAULT_BOOT_SOUND) != 0U,
+            settings_get_pref_u32(SETTINGS_KEY_BOOT_SOUND, SETTINGS_DEFAULT_BOOT_SOUND) != 0U ? "On" : "Off");
+        break;
+    case SETTINGS_ACTION_SOUND_TOUCH:
+        settings_update_toggle_row(
+            button,
+            settings_get_pref_u32(SETTINGS_KEY_TOUCH_SOUND, SETTINGS_DEFAULT_TOUCH_SOUND) != 0U,
+            settings_get_pref_u32(SETTINGS_KEY_TOUCH_SOUND, SETTINGS_DEFAULT_TOUCH_SOUND) != 0U ? "On" : "Off");
+        break;
+    case SETTINGS_ACTION_SOUND_SILENT:
+        settings_update_toggle_row(
+            button,
+            settings_get_pref_u32(SETTINGS_KEY_SILENT_MODE, SETTINGS_DEFAULT_SILENT_MODE) != 0U,
+            settings_get_pref_u32(SETTINGS_KEY_SILENT_MODE, SETTINGS_DEFAULT_SILENT_MODE) != 0U ? "On" : "Off");
+        break;
+    case SETTINGS_ACTION_SYSTEM_DEVELOPER_MODE:
+        settings_update_toggle_row(
+            button,
+            settings_get_pref_u32(SETTINGS_KEY_DEVELOPER_MODE, SETTINGS_DEFAULT_DEVELOPER_MODE) != 0U,
+            settings_get_pref_u32(SETTINGS_KEY_DEVELOPER_MODE,
+                                  SETTINGS_DEFAULT_DEVELOPER_MODE) != 0U ? "On" : "Off");
+        break;
+    default:
+        break;
+    }
 }
 
 static void settings_update_display_values(void)
@@ -661,16 +1084,16 @@ static void settings_update_about_values(void)
 static void settings_show_main(void)
 {
     static const settings_item_t items[] = {
-        {.icon = "D", .title = "Display", .subtitle = "Brightness and wake behavior",
-         .callback = settings_open_page, .target_page = SETTINGS_DISPLAY},
-        {.icon = "S", .title = "Sound", .subtitle = "Speaker and microphone profile",
-         .callback = settings_open_page, .target_page = SETTINGS_SOUND},
-        {.icon = "P", .title = "Power", .subtitle = "Battery and sleep controls",
-         .callback = settings_open_page, .target_page = SETTINGS_POWER},
-        {.icon = "Y", .title = "System", .subtitle = "Language, storage, developer",
-         .callback = settings_open_page, .target_page = SETTINGS_SYSTEM},
-        {.icon = "I", .title = "About", .subtitle = "Device and firmware information",
-         .callback = settings_open_page, .target_page = SETTINGS_ABOUT},
+        {.icon = LV_SYMBOL_IMAGE, .title = "Display", .subtitle = "Brightness and wake behavior",
+         .callback = settings_open_page, .target_page = SETTINGS_DISPLAY, .icon_bg_color = 0x007AFF},
+        {.icon = LV_SYMBOL_AUDIO, .title = "Sound", .subtitle = "Speaker and microphone profile",
+         .callback = settings_open_page, .target_page = SETTINGS_SOUND, .icon_bg_color = 0xFF2D55},
+        {.icon = LV_SYMBOL_POWER, .title = "Power", .subtitle = "Battery and sleep controls",
+         .callback = settings_open_page, .target_page = SETTINGS_POWER, .icon_bg_color = 0x34C759},
+        {.icon = LV_SYMBOL_SETTINGS, .title = "System", .subtitle = "Language, storage, developer",
+         .callback = settings_open_page, .target_page = SETTINGS_SYSTEM, .icon_bg_color = 0x5856D6},
+        {.icon = "i", .title = "About", .subtitle = "Device and firmware information",
+         .callback = settings_open_page, .target_page = SETTINGS_ABOUT, .icon_bg_color = 0xFF9500},
     };
 
     settings_show_items(SETTINGS_MAIN, items, sizeof(items) / sizeof(items[0]));
@@ -683,19 +1106,19 @@ static void settings_show_display(void)
     static settings_item_t items[] = {
         {.icon = "B", .title = "Active Brightness", .subtitle = display_brightness_value,
          .callback = settings_action_event, .target_page = SETTINGS_DISPLAY,
-         .action = SETTINGS_ACTION_DISPLAY_ACTIVE_BRIGHTNESS},
+         .action = SETTINGS_ACTION_DISPLAY_ACTIVE_BRIGHTNESS, .icon_bg_color = 0xFFD60A, .interact = SETTINGS_INTERACT_SLIDER},
         {.icon = "D", .title = "Dim Brightness", .subtitle = display_dim_value,
          .callback = settings_action_event, .target_page = SETTINGS_DISPLAY,
-         .action = SETTINGS_ACTION_DISPLAY_DIM_BRIGHTNESS},
+         .action = SETTINGS_ACTION_DISPLAY_DIM_BRIGHTNESS, .icon_bg_color = 0x64D2FF, .interact = SETTINGS_INTERACT_SLIDER},
         {.icon = "I", .title = "Dim After", .subtitle = display_dim_timeout_value,
          .callback = settings_action_event, .target_page = SETTINGS_DISPLAY,
-         .action = SETTINGS_ACTION_DISPLAY_DIM_TIMEOUT},
+         .action = SETTINGS_ACTION_DISPLAY_DIM_TIMEOUT, .icon_bg_color = 0xBF5AF2, .interact = SETTINGS_INTERACT_ROLLER},
         {.icon = "T", .title = "Screen Off After", .subtitle = display_timeout_value,
          .callback = settings_action_event, .target_page = SETTINGS_DISPLAY,
-         .action = SETTINGS_ACTION_DISPLAY_SLEEP_TIMEOUT},
+         .action = SETTINGS_ACTION_DISPLAY_SLEEP_TIMEOUT, .icon_bg_color = 0x5E5CE6, .interact = SETTINGS_INTERACT_ROLLER},
         {.icon = "W", .title = "Open Watch Face", .subtitle = "Return to the main watch screen",
          .callback = settings_action_event, .target_page = SETTINGS_DISPLAY,
-         .action = SETTINGS_ACTION_SYSTEM_OPEN_WATCHFACE},
+         .action = SETTINGS_ACTION_SYSTEM_OPEN_WATCHFACE, .icon_bg_color = 0x30D158, .interact = SETTINGS_INTERACT_BUTTON},
     };
 
     settings_show_items(SETTINGS_DISPLAY, items, sizeof(items) / sizeof(items[0]));
@@ -708,19 +1131,19 @@ static void settings_show_sound(void)
     static settings_item_t items[] = {
         {.icon = "V", .title = "Volume", .subtitle = sound_volume_value,
          .callback = settings_action_event, .target_page = SETTINGS_SOUND,
-         .action = SETTINGS_ACTION_SOUND_VOLUME},
+         .action = SETTINGS_ACTION_SOUND_VOLUME, .icon_bg_color = 0xFF9F0A, .interact = SETTINGS_INTERACT_SLIDER},
         {.icon = "B", .title = "Boot Sound", .subtitle = sound_boot_value,
          .callback = settings_action_event, .target_page = SETTINGS_SOUND,
-         .action = SETTINGS_ACTION_SOUND_BOOT},
+         .action = SETTINGS_ACTION_SOUND_BOOT, .icon_bg_color = 0x0A84FF, .interact = SETTINGS_INTERACT_TOGGLE},
         {.icon = "T", .title = "Touch Sound", .subtitle = sound_touch_value,
          .callback = settings_action_event, .target_page = SETTINGS_SOUND,
-         .action = SETTINGS_ACTION_SOUND_TOUCH},
+         .action = SETTINGS_ACTION_SOUND_TOUCH, .icon_bg_color = 0x30D158, .interact = SETTINGS_INTERACT_TOGGLE},
         {.icon = "M", .title = "Mic Gain", .subtitle = sound_mic_gain_value,
          .callback = settings_action_event, .target_page = SETTINGS_SOUND,
-         .action = SETTINGS_ACTION_SOUND_MIC_GAIN},
+         .action = SETTINGS_ACTION_SOUND_MIC_GAIN, .icon_bg_color = 0xBF5AF2, .interact = SETTINGS_INTERACT_SLIDER},
         {.icon = "S", .title = "Silent Mode", .subtitle = sound_silent_value,
          .callback = settings_action_event, .target_page = SETTINGS_SOUND,
-         .action = SETTINGS_ACTION_SOUND_SILENT},
+         .action = SETTINGS_ACTION_SOUND_SILENT, .icon_bg_color = 0xFF453A, .interact = SETTINGS_INTERACT_TOGGLE},
     };
 
     settings_show_items(SETTINGS_SOUND, items, sizeof(items) / sizeof(items[0]));
@@ -732,18 +1155,18 @@ static void settings_show_power(void)
 
     static settings_item_t items[] = {
         {.icon = "%", .title = "Battery", .subtitle = power_battery_value,
-         .callback = NULL, .target_page = SETTINGS_POWER, .action = SETTINGS_ACTION_NONE},
+         .callback = NULL, .target_page = SETTINGS_POWER, .action = SETTINGS_ACTION_NONE, .icon_bg_color = 0x30D158, .interact = SETTINGS_INTERACT_INFO},
         {.icon = "C", .title = "Charging Policy", .subtitle = power_policy_value,
-         .callback = NULL, .target_page = SETTINGS_POWER, .action = SETTINGS_ACTION_NONE},
+         .callback = NULL, .target_page = SETTINGS_POWER, .action = SETTINGS_ACTION_NONE, .icon_bg_color = 0x0A84FF, .interact = SETTINGS_INTERACT_INFO},
         {.icon = "Z", .title = "Deep Sleep After", .subtitle = power_sleep_value,
          .callback = settings_action_event, .target_page = SETTINGS_POWER,
-         .action = SETTINGS_ACTION_POWER_DEEP_SLEEP_TIMEOUT},
+         .action = SETTINGS_ACTION_POWER_DEEP_SLEEP_TIMEOUT, .icon_bg_color = 0xBF5AF2, .interact = SETTINGS_INTERACT_ROLLER},
         {.icon = "R", .title = "Restart", .subtitle = "Software restart",
          .callback = settings_action_event, .target_page = SETTINGS_POWER,
-         .action = SETTINGS_ACTION_POWER_RESTART},
+         .action = SETTINGS_ACTION_POWER_RESTART, .icon_bg_color = 0xFF9F0A, .interact = SETTINGS_INTERACT_BUTTON},
         {.icon = "X", .title = "Shutdown", .subtitle = "Power off sequence",
          .callback = settings_action_event, .target_page = SETTINGS_POWER,
-         .action = SETTINGS_ACTION_POWER_SHUTDOWN},
+         .action = SETTINGS_ACTION_POWER_SHUTDOWN, .icon_bg_color = 0xFF453A, .interact = SETTINGS_INTERACT_BUTTON},
     };
 
     settings_show_items(SETTINGS_POWER, items, sizeof(items) / sizeof(items[0]));
@@ -756,17 +1179,17 @@ static void settings_show_system(void)
     static settings_item_t items[] = {
         {.icon = "L", .title = "Language", .subtitle = system_language_value,
          .callback = settings_action_event, .target_page = SETTINGS_SYSTEM,
-         .action = SETTINGS_ACTION_SYSTEM_LANGUAGE},
+         .action = SETTINGS_ACTION_SYSTEM_LANGUAGE, .icon_bg_color = 0x64D2FF, .interact = SETTINGS_INTERACT_ROLLER},
         {.icon = "D", .title = "Date & Time", .subtitle = system_time_value,
-         .callback = NULL, .target_page = SETTINGS_SYSTEM, .action = SETTINGS_ACTION_NONE},
+         .callback = NULL, .target_page = SETTINGS_SYSTEM, .action = SETTINGS_ACTION_NONE, .icon_bg_color = 0x0A84FF, .interact = SETTINGS_INTERACT_INFO},
         {.icon = "S", .title = "Storage", .subtitle = system_storage_value,
-         .callback = NULL, .target_page = SETTINGS_SYSTEM, .action = SETTINGS_ACTION_NONE},
+         .callback = NULL, .target_page = SETTINGS_SYSTEM, .action = SETTINGS_ACTION_NONE, .icon_bg_color = 0x8E8E93, .interact = SETTINGS_INTERACT_INFO},
         {.icon = ">", .title = "Developer Mode", .subtitle = system_dev_value,
          .callback = settings_action_event, .target_page = SETTINGS_SYSTEM,
-         .action = SETTINGS_ACTION_SYSTEM_DEVELOPER_MODE},
+         .action = SETTINGS_ACTION_SYSTEM_DEVELOPER_MODE, .icon_bg_color = 0xFF9F0A, .interact = SETTINGS_INTERACT_TOGGLE},
         {.icon = "F", .title = "Factory Reset", .subtitle = "Restore local defaults",
          .callback = settings_action_event, .target_page = SETTINGS_SYSTEM,
-         .action = SETTINGS_ACTION_SYSTEM_FACTORY_RESET},
+         .action = SETTINGS_ACTION_SYSTEM_FACTORY_RESET, .icon_bg_color = 0xFF453A, .interact = SETTINGS_INTERACT_BUTTON},
     };
 
     settings_show_items(SETTINGS_SYSTEM, items, sizeof(items) / sizeof(items[0]));
@@ -778,17 +1201,17 @@ static void settings_show_about(void)
 
     static settings_item_t items[] = {
         {.icon = "N", .title = "Device Name", .subtitle = SETTINGS_DEVICE_NAME,
-         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE},
+         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE, .icon_bg_color = 0x0A84FF},
         {.icon = "F", .title = "Firmware Version", .subtitle = about_fw_value,
-         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE},
+         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE, .icon_bg_color = 0x8E8E93},
         {.icon = "H", .title = "Hardware Version", .subtitle = SETTINGS_HARDWARE_VERSION,
-         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE},
+         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE, .icon_bg_color = 0x8E8E93},
         {.icon = "M", .title = "MAC Address", .subtitle = about_mac_value,
-         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE},
+         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE, .icon_bg_color = 0x8E8E93},
         {.icon = "S", .title = "Serial Number", .subtitle = about_serial_value,
-         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE},
+         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE, .icon_bg_color = 0x8E8E93},
         {.icon = "L", .title = "License", .subtitle = "See repository license",
-         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE},
+         .callback = NULL, .target_page = SETTINGS_ABOUT, .action = SETTINGS_ACTION_NONE, .icon_bg_color = 0xFF9F0A},
     };
 
     settings_show_items(SETTINGS_ABOUT, items, sizeof(items) / sizeof(items[0]));
@@ -823,6 +1246,40 @@ static esp_err_t settings_init(void)
 
     settings_create_header();
     lv_obj_add_event_cb(back_button, settings_back_event, LV_EVENT_CLICKED, NULL);
+
+    // Overlay container for slider/roller (full screen, hidden by default)
+    overlay_container = lv_obj_create(screen);
+    lv_obj_set_size(overlay_container, SETTINGS_SCREEN_WIDTH, SETTINGS_SCREEN_HEIGHT);
+    lv_obj_align(overlay_container, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_color(overlay_container, lv_color_hex(0x0A0A0A), 0);
+    lv_obj_set_style_bg_opa(overlay_container, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(overlay_container, 0, 0);
+    lv_obj_set_style_radius(overlay_container, 0, 0);
+    lv_obj_clear_flag(overlay_container, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(overlay_container, LV_OBJ_FLAG_HIDDEN);
+
+    // OSD notification pill (on top, hidden by default)
+    osd_bg = lv_obj_create(screen);
+    lv_obj_align(osd_bg, LV_ALIGN_TOP_MID, 0, 8);
+    lv_obj_set_style_radius(osd_bg, 20, 0);
+    lv_obj_set_style_bg_color(osd_bg, lv_color_hex(0x2C2C2E), 0);
+    lv_obj_set_style_bg_opa(osd_bg, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(osd_bg, 0, 0);
+    lv_obj_set_style_pad_left(osd_bg, 16, 0);
+    lv_obj_set_style_pad_right(osd_bg, 16, 0);
+    lv_obj_set_style_pad_top(osd_bg, 8, 0);
+    lv_obj_set_style_pad_bottom(osd_bg, 8, 0);
+    lv_obj_set_width(osd_bg, LV_SIZE_CONTENT);
+    lv_obj_set_height(osd_bg, LV_SIZE_CONTENT);
+    lv_obj_clear_flag(osd_bg, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(osd_bg, LV_OBJ_FLAG_HIDDEN);
+
+    osd_label = lv_label_create(osd_bg);
+    lv_label_set_text(osd_label, "");
+    lv_obj_set_style_text_color(osd_label, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(osd_label, &ui_font_Title, 0);
+    lv_obj_center(osd_label);
+
     settings_show_main();
     ui_manager_unlock();
     return ESP_OK;
@@ -865,4 +1322,16 @@ const app_t *settings_app_descriptor(void)
         .resume = settings_resume,
     };
     return &app;
+}
+
+bool settings_app_handle_back(void)
+{
+    if (current_page != SETTINGS_MAIN) {
+        if (ui_manager_lock(500)) {
+            settings_show_main();
+            ui_manager_unlock();
+        }
+        return true;
+    }
+    return false;
 }

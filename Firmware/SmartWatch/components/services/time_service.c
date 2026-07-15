@@ -8,7 +8,7 @@
 
 static const char *TAG = "time_service";
 enum {
-    SMARTWATCH_CORE_WORKER = 1,
+    SMARTWATCH_CORE_SYSTEM = 0,
 };
 static platform_datetime_t latest;
 static bool ready;
@@ -42,7 +42,7 @@ static void time_task(void *arg)
                 .year = latest.year, .month = latest.month, .day = latest.day,
                 .hour = latest.hour, .minute = latest.minute, .second = latest.second,
             };
-            event_bus_publish(EVENT_TIME_UPDATED, &event, sizeof(event), 100);
+            event_bus_publish(EVENT_TIME_UPDATED, &event, sizeof(event), 0);
         } else {
             LOGW(TAG, "RTC read failed: %s", esp_err_to_name(err));
         }
@@ -64,7 +64,7 @@ static esp_err_t time_start(void)
         return ESP_OK;
     }
     return xTaskCreatePinnedToCore(time_task, "time", 3072, NULL, 4, &time_task_handle,
-                                   SMARTWATCH_CORE_WORKER) == pdPASS
+                                   SMARTWATCH_CORE_SYSTEM) == pdPASS
                ? ESP_OK : ESP_ERR_NO_MEM;
 }
 

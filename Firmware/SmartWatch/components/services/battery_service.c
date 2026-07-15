@@ -8,7 +8,7 @@
 
 static const char *TAG = "battery_service";
 enum {
-    SMARTWATCH_CORE_WORKER = 1,
+    SMARTWATCH_CORE_SYSTEM = 0,
 };
 static platform_power_status_t latest;
 static bool ready;
@@ -36,7 +36,7 @@ static void battery_task(void *arg)
                 .percent = latest.battery_percent,
                 .millivolts = latest.battery_mv,
             };
-            event_bus_publish(EVENT_BATTERY_UPDATED, &event, sizeof(event), 100);
+            event_bus_publish(EVENT_BATTERY_UPDATED, &event, sizeof(event), 0);
         } else {
             LOGW(TAG, "PMIC read failed: %s", esp_err_to_name(err));
         }
@@ -58,7 +58,7 @@ static esp_err_t battery_start(void)
         return ESP_OK;
     }
     return xTaskCreatePinnedToCore(battery_task, "battery", 3072, NULL, 4, &battery_task_handle,
-                                   SMARTWATCH_CORE_WORKER) == pdPASS
+                                   SMARTWATCH_CORE_SYSTEM) == pdPASS
                ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
