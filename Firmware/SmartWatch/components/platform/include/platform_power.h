@@ -51,3 +51,4 @@ esp_err_t platform_power_get_status(platform_power_status_t *status);
 esp_err_t platform_power_get_event(platform_power_event_t *event, uint32_t timeout_ms);
 esp_err_t platform_power_off(void);
 esp_err_t platform_power_enter_deep_sleep(uint32_t wake_timer_ms);
+esp_err_t platform_power_enter_light_sleep(uint32_t wake_timer_ms);

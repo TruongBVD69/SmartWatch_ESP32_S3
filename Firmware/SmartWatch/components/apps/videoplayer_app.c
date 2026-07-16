@@ -20,6 +20,7 @@
 #include "storage_manager.h"
 #include "esp_jpeg_dec.h"
 #include "avi_player.h"
+#include "avi_def.h"
 
 #define MAX_VIDEO_FILES 10
 #define DISP_WIDTH 320
@@ -65,6 +66,56 @@ static lv_obj_t *play_pause_btn_label = NULL;
 static float current_volume_percent = 75.0f;
 static lv_obj_t *volume_osd_label = NULL;
 static lv_timer_t *volume_osd_timer = NULL;
+
+static lv_obj_t *video_progress_bar = NULL;
+static lv_obj_t *time_elapsed_label = NULL;
+static lv_obj_t *time_total_label = NULL;
+static uint32_t video_total_frames = 0;
+static uint32_t video_fps = 30;
+static volatile uint32_t current_frame = 0;
+
+static bool get_avi_duration_info(const char *path, uint32_t *total_frames, uint32_t *fps)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return false;
+    }
+    
+    uint8_t buffer[512];
+    size_t bytes_read = fread(buffer, 1, sizeof(buffer), f);
+    fclose(f);
+    
+    if (bytes_read < sizeof(AVI_LIST_HEAD) * 2 + sizeof(AVI_AVIH_CHUNK)) {
+        return false;
+    }
+    
+    const uint8_t *pdata = buffer;
+    AVI_LIST_HEAD *riff = (AVI_LIST_HEAD*)pdata;
+    if (riff->List != 0x46464952 || riff->FourCC != 0x20495641) { // "RIFF", "AVI "
+        return false;
+    }
+    pdata += sizeof(AVI_LIST_HEAD);
+    
+    AVI_LIST_HEAD *list = (AVI_LIST_HEAD*)pdata;
+    if (list->List != 0x5453494c || list->FourCC != 0x6c726468) { // "LIST", "hdrl"
+        return false;
+    }
+    pdata += sizeof(AVI_LIST_HEAD);
+    
+    AVI_AVIH_CHUNK *avih = (AVI_AVIH_CHUNK*)pdata;
+    if (avih->FourCC != 0x68697661) { // "avih"
+        return false;
+    }
+    
+    *total_frames = avih->total_frames;
+    if (avih->us_per_frame > 0) {
+        *fps = 1000000 / avih->us_per_frame;
+    } else {
+        *fps = 30;
+    }
+    
+    return true;
+}
 
 static void volume_osd_hide_cb(lv_timer_t *timer)
 {
@@ -182,8 +233,29 @@ static void video_cb(frame_data_t *data, void *arg)
 
     if (skip_frames > 0) {
         skip_frames--;
+        current_frame++;
+        
+        // Update progress UI during skipping/seeking
+        if (ui_manager_lock(10)) {
+            if (video_total_frames > 0 && video_fps > 0) {
+                uint32_t current_secs = current_frame / video_fps;
+                int progress_pct = (current_frame * 100) / video_total_frames;
+                if (progress_pct > 100) progress_pct = 100;
+                if (video_progress_bar) {
+                    lv_bar_set_value(video_progress_bar, progress_pct, LV_ANIM_OFF);
+                }
+                char time_buf[16];
+                snprintf(time_buf, sizeof(time_buf), "%02u:%02u", (unsigned int)(current_secs / 60), (unsigned int)(current_secs % 60));
+                if (time_elapsed_label) {
+                    lv_label_set_text(time_elapsed_label, time_buf);
+                }
+            }
+            ui_manager_unlock();
+        }
         return;
     }
+
+    current_frame++;
 
     int next_buf_idx = (current_buf_idx + 1) % 2;
 
@@ -223,6 +295,21 @@ static void video_cb(frame_data_t *data, void *arg)
             lv_canvas_set_buffer(canvas, canvas_buf[next_buf_idx], DISP_WIDTH, DISP_HEIGHT, LV_COLOR_FORMAT_RGB565);
             current_buf_idx = next_buf_idx;
             lv_obj_invalidate(canvas);
+        }
+        
+        // Update progress UI
+        if (video_total_frames > 0 && video_fps > 0) {
+            uint32_t current_secs = current_frame / video_fps;
+            int progress_pct = (current_frame * 100) / video_total_frames;
+            if (progress_pct > 100) progress_pct = 100;
+            if (video_progress_bar) {
+                lv_bar_set_value(video_progress_bar, progress_pct, LV_ANIM_OFF);
+            }
+            char time_buf[16];
+            snprintf(time_buf, sizeof(time_buf), "%02u:%02u", (unsigned int)(current_secs / 60), (unsigned int)(current_secs % 60));
+            if (time_elapsed_label) {
+                lv_label_set_text(time_elapsed_label, time_buf);
+            }
         }
         ui_manager_unlock();
     }
@@ -360,6 +447,7 @@ static void avi_play_task(void *arg)
         restart_requested = false;
         is_paused = false;
         skip_frames = 0;
+        current_frame = 0;
 
         if (play_pause_btn_label && ui_manager_lock(1000)) {
             lv_label_set_text(play_pause_btn_label, LV_SYMBOL_PAUSE);
@@ -440,6 +528,32 @@ static void videoplayer_open_file(const char *path)
     }
 
     strncpy(playing_file_path, path, sizeof(playing_file_path));
+    
+    // Read AVI metadata
+    video_total_frames = 0;
+    video_fps = 30; // default fallback
+    get_avi_duration_info(path, &video_total_frames, &video_fps);
+
+    if (ui_manager_lock(100)) {
+        if (video_progress_bar) {
+            lv_bar_set_value(video_progress_bar, 0, LV_ANIM_OFF);
+        }
+        if (time_elapsed_label) {
+            lv_label_set_text(time_elapsed_label, "00:00");
+        }
+        if (time_total_label) {
+            if (video_total_frames > 0 && video_fps > 0) {
+                uint32_t total_secs = video_total_frames / video_fps;
+                char time_buf[16];
+                snprintf(time_buf, sizeof(time_buf), "%02u:%02u", (unsigned int)(total_secs / 60), (unsigned int)(total_secs % 60));
+                lv_label_set_text(time_total_label, time_buf);
+            } else {
+                lv_label_set_text(time_total_label, "--:--");
+            }
+        }
+        ui_manager_unlock();
+    }
+
     loop_playback = true;
     xTaskCreatePinnedToCore(avi_play_task, "avi_play_task", 12288, playing_file_path, 7, &play_task_handle, 0);
 }
@@ -607,6 +721,40 @@ static esp_err_t videoplayer_init(void)
     lv_obj_set_style_text_font(playback_title_label, &ui_font_Subtitle, 0);
     lv_obj_align(playback_title_label, LV_ALIGN_CENTER, 0, 75);
 
+    // Progress container
+    lv_obj_t *progress_container = lv_obj_create(playback_container);
+    lv_obj_set_size(progress_container, VIDEOPLAYER_CONTAINER_WIDTH, 30);
+    lv_obj_align(progress_container, LV_ALIGN_CENTER, 0, 115);
+    lv_obj_set_style_bg_opa(progress_container, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(progress_container, 0, 0);
+    lv_obj_set_style_pad_all(progress_container, 0, 0);
+    lv_obj_clear_flag(progress_container, LV_OBJ_FLAG_SCROLLABLE);
+
+    // Left time label (Elapsed time)
+    time_elapsed_label = lv_label_create(progress_container);
+    lv_label_set_text(time_elapsed_label, "00:00");
+    lv_obj_set_style_text_color(time_elapsed_label, lv_color_hex(0x8E8E93), 0);
+    lv_obj_set_style_text_font(time_elapsed_label, &lv_font_montserrat_14, 0);
+    lv_obj_align(time_elapsed_label, LV_ALIGN_LEFT_MID, 0, 0);
+
+    // Right time label (Total time)
+    time_total_label = lv_label_create(progress_container);
+    lv_label_set_text(time_total_label, "00:00");
+    lv_obj_set_style_text_color(time_total_label, lv_color_hex(0x8E8E93), 0);
+    lv_obj_set_style_text_font(time_total_label, &lv_font_montserrat_14, 0);
+    lv_obj_align(time_total_label, LV_ALIGN_RIGHT_MID, 0, 0);
+
+    // Progress bar
+    video_progress_bar = lv_bar_create(progress_container);
+    lv_obj_set_size(video_progress_bar, VIDEOPLAYER_CONTAINER_WIDTH - 110, 6);
+    lv_obj_align(video_progress_bar, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_color(video_progress_bar, lv_color_hex(0x2C2C2E), 0);
+    lv_obj_set_style_bg_opa(video_progress_bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(video_progress_bar, 3, 0);
+    lv_obj_set_style_bg_color(video_progress_bar, lv_color_hex(0x00C7BE), LV_PART_INDICATOR);
+    lv_bar_set_range(video_progress_bar, 0, 100);
+    lv_bar_set_value(video_progress_bar, 0, LV_ANIM_OFF);
+
     // Control bar container
     lv_obj_t *control_bar = lv_obj_create(playback_container);
     lv_obj_set_size(control_bar, VIDEOPLAYER_CONTAINER_WIDTH, 60);
@@ -630,7 +778,7 @@ static esp_err_t videoplayer_init(void)
     lv_obj_add_event_cb(vol_down_btn, vol_down_click_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *vol_down_icon = lv_label_create(vol_down_btn);
-    lv_label_set_text(vol_down_icon, LV_SYMBOL_MINUS);
+    lv_label_set_text(vol_down_icon, LV_SYMBOL_VOLUME_MID);
     lv_obj_set_style_text_color(vol_down_icon, lv_color_hex(0xFFFFFFFF), 0);
     lv_obj_set_style_text_font(vol_down_icon, &lv_font_montserrat_14, 0);
     lv_obj_center(vol_down_icon);
@@ -690,7 +838,7 @@ static esp_err_t videoplayer_init(void)
     lv_obj_add_event_cb(vol_up_btn, vol_up_click_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *vol_up_icon = lv_label_create(vol_up_btn);
-    lv_label_set_text(vol_up_icon, LV_SYMBOL_PLUS);
+    lv_label_set_text(vol_up_icon, LV_SYMBOL_VOLUME_MAX);
     lv_obj_set_style_text_color(vol_up_icon, lv_color_hex(0xFFFFFFFF), 0);
     lv_obj_set_style_text_font(vol_up_icon, &lv_font_montserrat_14, 0);
     lv_obj_center(vol_up_icon);

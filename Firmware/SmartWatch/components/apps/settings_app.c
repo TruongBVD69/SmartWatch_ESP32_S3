@@ -80,6 +80,7 @@ typedef enum {
     SETTINGS_ACTION_SYSTEM_DEVELOPER_MODE,
     SETTINGS_ACTION_SYSTEM_FACTORY_RESET,
     SETTINGS_ACTION_SYSTEM_OPEN_WATCHFACE,
+    SETTINGS_ACTION_SYSTEM_UPDATE,
 } settings_action_t;
 
 typedef enum {
@@ -935,6 +936,9 @@ static void settings_handle_action(settings_action_t action)
     case SETTINGS_ACTION_SYSTEM_OPEN_WATCHFACE:
         (void)app_manager_open(APP_ID_WATCHFACE, NULL);
         return;
+    case SETTINGS_ACTION_SYSTEM_UPDATE:
+        (void)app_manager_open(APP_ID_OTA, NULL);
+        return;
     case SETTINGS_ACTION_NONE:
     default:
         break;
@@ -1190,6 +1194,9 @@ static void settings_show_system(void)
         {.icon = "F", .title = "Factory Reset", .subtitle = "Restore local defaults",
          .callback = settings_action_event, .target_page = SETTINGS_SYSTEM,
          .action = SETTINGS_ACTION_SYSTEM_FACTORY_RESET, .icon_bg_color = 0xFF453A, .interact = SETTINGS_INTERACT_BUTTON},
+        {.icon = "U", .title = "System Update", .subtitle = "Check OTA updates",
+         .callback = settings_action_event, .target_page = SETTINGS_SYSTEM,
+         .action = SETTINGS_ACTION_SYSTEM_UPDATE, .icon_bg_color = 0x30D158, .interact = SETTINGS_INTERACT_BUTTON},
     };
 
     settings_show_items(SETTINGS_SYSTEM, items, sizeof(items) / sizeof(items[0]));

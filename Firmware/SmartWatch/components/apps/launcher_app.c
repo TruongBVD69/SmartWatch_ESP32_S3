@@ -1,4 +1,5 @@
 #include "launcher_app.h"
+#include "logger.h"
 
 #include "app_manager.h"
 #include "battery_service.h"
@@ -44,7 +45,7 @@ static const launcher_item_t LAUNCHER_ITEMS[] = {
     {.icon = LV_SYMBOL_POWER, .title = "Diagnostics", .icon_bg_color = 0xFF453A, .app_id = APP_ID_DIAGNOSTICS, .enabled = true},
     {.icon = LV_SYMBOL_VIDEO, .title = "Video Player", .icon_bg_color = 0x00C7BE, .app_id = APP_ID_VIDEOPLAYER, .enabled = true},
     {.icon = "AI", .title = "XiaoZhi AI", .icon_bg_color = 0xFF2D55, .app_id = APP_ID_XIAOZHI, .enabled = false},
-    {.icon = LV_SYMBOL_AUDIO, .title = "Music", .icon_bg_color = 0xFF9500, .app_id = APP_ID_MAX, .enabled = false},
+    {.icon = LV_SYMBOL_AUDIO, .title = "Music", .icon_bg_color = 0xFF9500, .app_id = APP_ID_MUSIC, .enabled = true},
     {.icon = LV_SYMBOL_DIRECTORY, .title = "Recorder", .icon_bg_color = 0x34C759, .app_id = APP_ID_MAX, .enabled = false},
 };
 
@@ -185,6 +186,78 @@ static esp_err_t launcher_init(void)
     return ESP_OK;
 }
 
+static lv_obj_t *crash_modal = NULL;
+
+static void crash_dismiss_click_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_sound_try_play_tap();
+    if (crash_modal) {
+        if (ui_manager_lock(100)) {
+            lv_obj_delete(crash_modal);
+            crash_modal = NULL;
+            ui_manager_unlock();
+        }
+    }
+    logger_clear_crash_record();
+}
+
+static void check_and_show_crash_recovery(void)
+{
+    if (logger_has_crash_record()) {
+        esp_reset_reason_t reason = logger_get_last_crash_reason();
+        const char *reason_str = "Software Panic";
+        if (reason == ESP_RST_INT_WDT) reason_str = "Interrupt Watchdog";
+        else if (reason == ESP_RST_TASK_WDT) reason_str = "Task Watchdog Timeout";
+        else if (reason == ESP_RST_PANIC) reason_str = "Core CPU Exception";
+
+        if (!ui_manager_lock(100)) return;
+
+        // Create overlay modal container
+        crash_modal = lv_obj_create(screen);
+        lv_obj_set_size(crash_modal, 360, 240);
+        lv_obj_center(crash_modal);
+        lv_obj_set_style_bg_color(crash_modal, lv_color_hex(0x1C1C1E), 0);
+        lv_obj_set_style_bg_opa(crash_modal, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(crash_modal, lv_color_hex(0xFF453A), 0); // Apple Red border
+        lv_obj_set_style_border_width(crash_modal, 2, 0);
+        lv_obj_set_style_radius(crash_modal, 18, 0);
+        lv_obj_set_style_pad_all(crash_modal, 16, 0);
+        lv_obj_clear_flag(crash_modal, LV_OBJ_FLAG_SCROLLABLE);
+
+        // Alert title
+        lv_obj_t *title = lv_label_create(crash_modal);
+        lv_label_set_text(title, "System Recovery");
+        lv_obj_set_style_text_color(title, lv_color_hex(0xFF453A), 0);
+        lv_obj_set_style_text_font(title, &ui_font_Title, 0);
+        lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
+
+        // Alert message
+        lv_obj_t *msg = lv_label_create(crash_modal);
+        lv_obj_set_width(msg, 320);
+        lv_label_set_text_fmt(msg, "Watch restarted after a crash.\n\nReason: %s", reason_str);
+        lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(msg, lv_color_hex(0xFFFFFFFF), 0);
+        lv_obj_set_style_text_font(msg, &ui_font_Subtitle, 0);
+        lv_obj_align(msg, LV_ALIGN_TOP_MID, 0, 48);
+
+        // Dismiss Button
+        lv_obj_t *btn = lv_button_create(crash_modal);
+        lv_obj_set_size(btn, 140, 42);
+        lv_obj_align(btn, LV_ALIGN_BOTTOM_MID, 0, -8);
+        lv_obj_set_style_radius(btn, 21, 0);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(0xFF453A), 0);
+        lv_obj_add_event_cb(btn, crash_dismiss_click_cb, LV_EVENT_CLICKED, NULL);
+        
+        lv_obj_t *btn_lbl = lv_label_create(btn);
+        lv_label_set_text(btn_lbl, "Dismiss");
+        lv_obj_set_style_text_color(btn_lbl, lv_color_hex(0xFFFFFFFF), 0);
+        lv_obj_center(btn_lbl);
+
+        ui_manager_unlock();
+    }
+}
+
 static esp_err_t launcher_enter(void *param)
 {
     (void)param;
@@ -192,6 +265,9 @@ static esp_err_t launcher_enter(void *param)
         launcher_animate_container();
         ui_manager_unlock();
     }
+    
+    check_and_show_crash_recovery();
+    
     return screen_manager_show(screen);
 }
 

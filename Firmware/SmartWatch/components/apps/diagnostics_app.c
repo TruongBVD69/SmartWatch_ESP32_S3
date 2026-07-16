@@ -199,7 +199,10 @@ static void audio_test_task(void *arg)
     size_t used = 0;
 
     esp_err_t speaker_err = run_speaker_test();
-    used = append_line(text, used, sizeof(text), "Speaker self-test: %s\n",
+    runtime_state.speaker_pass = (speaker_err == ESP_OK);
+    used = append_line(text, used, sizeof(text), 
+                       "%s Speaker Test: %s\n",
+                       runtime_state.speaker_pass ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE,
                        speaker_err == ESP_OK ? "PASS" : esp_err_to_name(speaker_err));
 
     int16_t mic_min = 0;
@@ -207,11 +210,12 @@ static void audio_test_task(void *arg)
     esp_err_t mic_err = run_microphone_test(&mic_min, &mic_max);
     const int mic_range = mic_max - mic_min;
     const bool mic_signal_ok = mic_err == ESP_OK && mic_range >= MIC_SIGNAL_RANGE_MIN;
-    runtime_state.speaker_pass = (speaker_err == ESP_OK);
     runtime_state.mic_pass = mic_signal_ok;
     runtime_state.mic_min = mic_min;
     runtime_state.mic_max = mic_max;
-    used = append_line(text, used, sizeof(text), "Mic self-test: %s (%d..%d)\n",
+    used = append_line(text, used, sizeof(text), 
+                       "%s Microphone Test: %s (%d..%d)\n",
+                       mic_signal_ok ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE,
                        mic_signal_ok ? "PASS"
                                      : (mic_err == ESP_OK ? "FAIL: no signal"
                                                           : esp_err_to_name(mic_err)),
@@ -223,6 +227,9 @@ static void audio_test_task(void *arg)
         lv_obj_clear_state(refresh_button, LV_STATE_DISABLED);
         ui_manager_unlock();
     }
+    
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    diagnostics_schedule_refresh();
     vTaskDelete(NULL);
 }
 
@@ -339,79 +346,111 @@ static void diagnostics_task(void *arg)
     case PLATFORM_INPUT_LONG_PRESS: last_action_name = "LONG"; break;
     }
 
+    // Section 1: System Info
     used = append_line(text, used, sizeof(text),
-                       "App: %s\nBack stack: %s (%u)\nAssets: %s\nSD mounted: %s\n\n",
+                       "=== SYSTEM INFO ===\n"
+                       "App: %s\n"
+                       "Back Stack: %s (%u)\n"
+                       "Assets: %s (%s)\n"
+                       "SD Mounted: %s (%s)\n\n",
                        app_manager_current() != NULL ? app_manager_current()->name : "-",
-                       app_manager_can_go_back() ? "available" : "empty",
+                       app_manager_can_go_back() ? "Available" : "Empty",
                        (unsigned)app_manager_history_depth(),
-                       storage->assets_ready ? "ready" : "missing",
-                       storage_service_sd_is_mounted() ? "YES" : "NO");
-    used = append_history(text, used, sizeof(text));
-    used = append_line(text, used, sizeof(text), "\n");
+                       storage->assets_ready ? "Ready" : "Missing",
+                       storage->assets_ready ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE,
+                       storage_service_sd_is_mounted() ? "Yes" : "No",
+                       storage_service_sd_is_mounted() ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE);
+
+    // Section 2: Hardware Status
+    const char *display_sym = platform->display_ready ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE;
+    const char *touch_sym = platform->touch_ready ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE;
+    const char *rtc_sym = platform->rtc_ready ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE;
+    const char *imu_sym = platform->imu_ready ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE;
+    const char *power_sym = platform->power_ready ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE;
+    const char *buttons_sym = platform->buttons_ready ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE;
+
     used = append_line(text, used, sizeof(text),
-                       "Display: %s  Touch: %s\nRTC: %s  IMU: %s\nPower: %s  Buttons: %s\n\n",
-                       platform->display_ready ? "OK" : "FAIL",
-                       platform->touch_ready ? "OK" : "FAIL",
-                       platform->rtc_ready ? "OK" : "FAIL",
-                       platform->imu_ready ? "OK" : "FAIL",
-                       platform->power_ready ? "OK" : "FAIL",
-                       platform->buttons_ready ? "OK" : "FAIL");
+                       "=== HARDWARE MODULES ===\n"
+                       "%s Display    %s Touch\n"
+                       "%s RTC        %s IMU\n"
+                       "%s Power      %s Buttons\n\n",
+                       display_sym, touch_sym, rtc_sym, imu_sym, power_sym, buttons_sym);
+
+    // Section 3: Functional Tests
+    const char *touch_live_sym = runtime_state.touch_seen ? LV_SYMBOL_OK : LV_SYMBOL_WARNING;
+    const char *boot_live_sym = runtime_state.boot_seen ? LV_SYMBOL_OK : LV_SYMBOL_WARNING;
+    const char *power_live_sym = runtime_state.power_seen ? LV_SYMBOL_OK : LV_SYMBOL_WARNING;
+
     used = append_line(text, used, sizeof(text),
-                       "RTC read: %s\nBattery read: %s\nIMU read: %s\n",
-                       rtc_ok ? "OK" : "FAIL",
-                       battery_ok ? "OK" : "FAIL",
-                       imu_ok ? "OK" : "FAIL");
-    used = append_line(text, used, sizeof(text),
-                       "Touch live: %s\nBOOT button live: %s\nPWR button live: %s\n"
-                       "Last input: %s %s (%lums)\n",
-                       runtime_state.touch_seen ? "PASS" : "WAIT",
-                       runtime_state.boot_seen ? "PASS" : "WAIT",
-                       runtime_state.power_seen ? "PASS" : "WAIT",
+                       "=== FUNCTIONAL TESTS ===\n"
+                       "%s RTC Read: %s\n"
+                       "%s Battery Read: %s\n"
+                       "%s IMU Read: %s\n"
+                       "%s Touch Live: %s\n"
+                       "%s BOOT Button Live: %s\n"
+                       "%s PWR Button Live: %s\n"
+                       "Last Input: %s %s (%u ms)\n\n",
+                       rtc_ok ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE, rtc_ok ? "OK" : "FAIL",
+                       battery_ok ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE, battery_ok ? "OK" : "FAIL",
+                       imu_ok ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE, imu_ok ? "OK" : "FAIL",
+                       touch_live_sym, runtime_state.touch_seen ? "PASS" : "WAIT",
+                       boot_live_sym, runtime_state.boot_seen ? "PASS" : "WAIT",
+                       power_live_sym, runtime_state.power_seen ? "PASS" : "WAIT",
                        last_input_name, last_action_name,
-                       (unsigned long)runtime_state.last_input.duration_ms);
-    used = append_line(text, used, sizeof(text),
-                       "Session: %s via %s idle=%lums br=%u%%\n"
-                       "Last event: %s via %s idle=%lums br=%u%%\n"
-                       "Timeouts: idle=%lus dim=%lus sleep=%lus\n",
-                       session_state_name(session.state),
-                       session_reason_name(session.reason),
-                       (unsigned long)session.idle_ms,
-                       session.brightness,
-                       session_state_name((session_state_t)runtime_state.last_session.state),
-                       session_reason_name((session_reason_t)runtime_state.last_session.reason),
-                       (unsigned long)runtime_state.last_session.idle_ms,
-                       runtime_state.last_session.brightness,
-                       (unsigned long)(session_cfg.idle_timeout_ms / 1000),
-                       (unsigned long)(session_cfg.dim_timeout_ms / 1000),
-                       (unsigned long)(session_cfg.sleep_timeout_ms / 1000));
+                       (unsigned)runtime_state.last_input.duration_ms);
 
     diagnostics_set_text(text);
     vTaskDelay(pdMS_TO_TICKS(100));
 
+    // Section 4: SD Self Test
     esp_err_t sd_err = storage_service_mount_sd();
-    used = append_line(text, used, sizeof(text), "SD self-test: %s\n",
-                       sd_err == ESP_OK ? "PASS" : esp_err_to_name(sd_err));
+    const char *sd_sym = (sd_err == ESP_OK) ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE;
+    used = append_line(text, used, sizeof(text),
+                       "=== SD CARD TEST ===\n"
+                       "%s Mount Test: %s\n\n",
+                       sd_sym, sd_err == ESP_OK ? "PASS" : esp_err_to_name(sd_err));
     diagnostics_set_text(text);
     vTaskDelay(pdMS_TO_TICKS(100));
 
+    // Section 5: Audio Self Test
+    const char *speaker_sym = runtime_state.speaker_pass ? LV_SYMBOL_OK : LV_SYMBOL_WARNING;
+    const char *mic_sym = runtime_state.mic_pass ? LV_SYMBOL_OK : LV_SYMBOL_WARNING;
     used = append_line(text, used, sizeof(text),
-                       "Audio self-test: manual\n"
-                       "Speaker: %s\nMic: %s (%d..%d)\n"
-                       "Use the Audio button to rerun.\n\n",
-                       runtime_state.speaker_pass ? "PASS" : "WAIT",
-                       runtime_state.mic_pass ? "PASS" : "WAIT",
+                       "=== AUDIO TEST ===\n"
+                       "%s Speaker: %s\n"
+                       "%s Mic: %s (%d..%d)\n"
+                       "Note: Use Audio button to test.\n\n",
+                       speaker_sym, runtime_state.speaker_pass ? "PASS" : "WAIT",
+                       mic_sym, runtime_state.mic_pass ? "PASS" : "WAIT",
                        runtime_state.mic_min, runtime_state.mic_max);
 
-    used = append_line(text, used, sizeof(text), "Services:\n");
+    // Section 6: Active Sessions
+    used = append_line(text, used, sizeof(text),
+                       "=== ACTIVE SESSIONS ===\n"
+                       "State: %s (via %s)\n"
+                       "Idle: %u ms\n"
+                       "Brightness: %u%%\n"
+                       "Timeouts:\n"
+                       "  Idle: %u s, Dim: %u s, Sleep: %u s\n\n",
+                       session_state_name(session.state),
+                       session_reason_name(session.reason),
+                       (unsigned)session.idle_ms,
+                       (unsigned)session.brightness,
+                       (unsigned)(session_cfg.idle_timeout_ms / 1000),
+                       (unsigned)(session_cfg.dim_timeout_ms / 1000),
+                       (unsigned)(session_cfg.sleep_timeout_ms / 1000));
+
+    // Section 7: Services
+    used = append_line(text, used, sizeof(text), "=== SYSTEM SERVICES ===\n");
     const char *names[] = {"battery", "time", "sensor", "audio", "storage"};
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         const service_runtime_info_t *info = service_manager_find(names[i]);
         if (info == NULL) continue;
+        const char *svc_sym = (info->state == SERVICE_STATE_READY) ? LV_SYMBOL_OK : LV_SYMBOL_WARNING;
         used = append_line(text, used, sizeof(text),
-                           "%s=%s err=%s fail=%u restart=%u\n",
-                           info->name, service_state_name(info->state),
-                           esp_err_to_name(info->last_error),
-                           info->failure_count, info->restart_count);
+                           "%s %s: %s (Restarts: %u)\n",
+                           svc_sym, info->name, service_state_name(info->state),
+                           (unsigned)info->restart_count);
     }
 
     if (run_id == diagnostics_run_id) {
@@ -431,37 +470,70 @@ static esp_err_t diagnostics_init(void)
     if (!ui_manager_lock(1000)) return ESP_ERR_TIMEOUT;
     screen = ui_manager_create_screen();
     lv_obj_add_event_cb(screen, diagnostics_touch_event, LV_EVENT_PRESSED, NULL);
+    
     lv_obj_t *title = lv_label_create(screen);
     lv_label_set_text(title, "Diagnostics");
     lv_obj_set_style_text_color(title, ui_theme_text_primary(), 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 30);
-    status_label = lv_label_create(screen);
-    lv_obj_set_width(status_label, 330);
-    lv_obj_set_style_text_color(status_label, ui_theme_text_secondary(), 0);
-    lv_obj_align(status_label, LV_ALIGN_TOP_LEFT, 40, 90);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 24);
 
+    // Scrollable container for logs
+    lv_obj_t *scroll_container = lv_obj_create(screen);
+    lv_obj_set_size(scroll_container, 362, 330);
+    lv_obj_align(scroll_container, LV_ALIGN_TOP_MID, 0, 72);
+    lv_obj_set_style_bg_color(scroll_container, lv_color_hex(0x1C1C1E), 0);
+    lv_obj_set_style_bg_opa(scroll_container, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(scroll_container, lv_color_hex(0x2C2C2E), 0);
+    lv_obj_set_style_border_width(scroll_container, 1, 0);
+    lv_obj_set_style_radius(scroll_container, 16, 0);
+    lv_obj_set_style_pad_all(scroll_container, 12, 0);
+    lv_obj_set_scroll_dir(scroll_container, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(scroll_container, LV_SCROLLBAR_MODE_OFF); // Hide scrollbar for premium look
+
+    status_label = lv_label_create(scroll_container);
+    lv_obj_set_width(status_label, 338);
+    lv_obj_set_style_text_color(status_label, ui_theme_text_secondary(), 0);
+    lv_obj_align(status_label, LV_ALIGN_TOP_LEFT, 0, 0);
+
+    // Audio button
     audio_button = lv_button_create(screen);
-    lv_obj_set_size(audio_button, 104, 42);
+    lv_obj_set_size(audio_button, 108, 42);
     lv_obj_align(audio_button, LV_ALIGN_BOTTOM_LEFT, 24, -28);
+    lv_obj_set_style_radius(audio_button, 21, 0);
+    lv_obj_set_style_bg_color(audio_button, lv_color_hex(0x30D158), 0); // Apple Green
+    lv_obj_set_style_bg_opa(audio_button, LV_OPA_COVER, 0);
     lv_obj_add_event_cb(audio_button, diagnostics_run_audio, LV_EVENT_CLICKED, NULL);
     lv_obj_t *audio_label = lv_label_create(audio_button);
-    lv_label_set_text(audio_label, "Audio");
+    lv_label_set_text(audio_label, LV_SYMBOL_AUDIO " Audio");
+    lv_obj_set_style_text_color(audio_label, lv_color_hex(0xFFFFFFFF), 0);
+    lv_obj_set_style_text_font(audio_label, &lv_font_montserrat_14, 0);
     lv_obj_center(audio_label);
 
+    // Refresh button
     refresh_button = lv_button_create(screen);
-    lv_obj_set_size(refresh_button, 104, 42);
+    lv_obj_set_size(refresh_button, 108, 42);
     lv_obj_align(refresh_button, LV_ALIGN_BOTTOM_MID, 0, -28);
+    lv_obj_set_style_radius(refresh_button, 21, 0);
+    lv_obj_set_style_bg_color(refresh_button, lv_color_hex(0x00C7BE), 0); // Apple Teal
+    lv_obj_set_style_bg_opa(refresh_button, LV_OPA_COVER, 0);
     lv_obj_add_event_cb(refresh_button, diagnostics_refresh, LV_EVENT_CLICKED, NULL);
     lv_obj_t *refresh_label = lv_label_create(refresh_button);
-    lv_label_set_text(refresh_label, "Refresh");
+    lv_label_set_text(refresh_label, LV_SYMBOL_REFRESH " Run");
+    lv_obj_set_style_text_color(refresh_label, lv_color_hex(0xFFFFFFFF), 0);
+    lv_obj_set_style_text_font(refresh_label, &lv_font_montserrat_14, 0);
     lv_obj_center(refresh_label);
 
+    // Back button
     lv_obj_t *back_button = lv_button_create(screen);
-    lv_obj_set_size(back_button, 104, 42);
+    lv_obj_set_size(back_button, 108, 42);
     lv_obj_align(back_button, LV_ALIGN_BOTTOM_RIGHT, -24, -28);
+    lv_obj_set_style_radius(back_button, 21, 0);
+    lv_obj_set_style_bg_color(back_button, lv_color_hex(0xFF453A), 0); // Apple Red
+    lv_obj_set_style_bg_opa(back_button, LV_OPA_COVER, 0);
     lv_obj_add_event_cb(back_button, diagnostics_back, LV_EVENT_CLICKED, NULL);
     lv_obj_t *back_label = lv_label_create(back_button);
-    lv_label_set_text(back_label, "Back");
+    lv_label_set_text(back_label, LV_SYMBOL_LEFT " Back");
+    lv_obj_set_style_text_color(back_label, lv_color_hex(0xFFFFFFFF), 0);
+    lv_obj_set_style_text_font(back_label, &lv_font_montserrat_14, 0);
     lv_obj_center(back_label);
 
     ui_manager_unlock();

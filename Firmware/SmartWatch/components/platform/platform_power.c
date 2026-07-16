@@ -128,3 +128,38 @@ esp_err_t platform_power_enter_deep_sleep(uint32_t wake_timer_ms)
     esp_deep_sleep_start();
     return ESP_OK;
 }
+
+esp_err_t platform_power_enter_light_sleep(uint32_t wake_timer_ms)
+{
+    ESP_RETURN_ON_ERROR(esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL),
+                        TAG, "clear wake sources failed");
+
+    // Configure GPIOs as wakeup sources
+    ESP_RETURN_ON_ERROR(gpio_wakeup_enable(GPIO_NUM_0, GPIO_INTR_LOW_LEVEL),
+                        TAG, "enable boot btn wake failed");
+    ESP_RETURN_ON_ERROR(gpio_wakeup_enable(GPIO_NUM_10, GPIO_INTR_HIGH_LEVEL),
+                        TAG, "enable pwr btn wake failed");
+    ESP_RETURN_ON_ERROR(gpio_wakeup_enable(GPIO_NUM_38, GPIO_INTR_LOW_LEVEL),
+                        TAG, "enable touch wake failed");
+
+    ESP_RETURN_ON_ERROR(esp_sleep_enable_gpio_wakeup(),
+                        TAG, "enable gpio sleep wake failed");
+
+    if (wake_timer_ms > 0) {
+        ESP_RETURN_ON_ERROR(esp_sleep_enable_timer_wakeup((uint64_t)wake_timer_ms * 1000ULL),
+                            TAG, "enable timer wake failed");
+    }
+
+    ESP_LOGD(TAG, "Entering light sleep");
+    esp_err_t err = esp_light_sleep_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Light sleep failed: %s", esp_err_to_name(err));
+    }
+
+    // Clean up wakeup configurations
+    gpio_wakeup_disable(GPIO_NUM_0);
+    gpio_wakeup_disable(GPIO_NUM_10);
+    gpio_wakeup_disable(GPIO_NUM_38);
+
+    return err;
+}

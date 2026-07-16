@@ -18,6 +18,8 @@ typedef enum {
     EVENT_SENSOR_UPDATED,
     EVENT_UI_ACTION,
     EVENT_SESSION_STATE,
+    EVENT_BLE,
+    EVENT_WIFI,
 } event_id_t;
 
 typedef enum {

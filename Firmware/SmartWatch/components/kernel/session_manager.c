@@ -351,6 +351,18 @@ static void session_task(void *arg)
             session_transition_locked(SESSION_STATE_IDLE, SESSION_REASON_TIMEOUT);
         }
 
+        if (session.state == SESSION_STATE_SLEEP_REQUESTED && !should_deep_sleep) {
+            xSemaphoreGive(state_lock);
+            platform_power_enter_light_sleep(1000);
+            if (xSemaphoreTake(state_lock, portMAX_DELAY) == pdTRUE) {
+                if (platform_touch_wakeup_pending()) {
+                    session_wake_locked(SESSION_REASON_INPUT);
+                }
+                xSemaphoreGive(state_lock);
+            }
+            continue;
+        }
+
         xSemaphoreGive(state_lock);
     }
 }
