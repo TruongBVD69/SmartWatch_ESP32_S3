@@ -7,6 +7,7 @@
 #include "esp_check.h"
 #include "esp_vfs_fat.h"
 #include "esp_spiffs.h"
+#include "esp_heap_caps.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "freertos/FreeRTOS.h"
@@ -44,6 +45,21 @@ static const audio_codec_if_t *speaker_codec_if = NULL;
 static const audio_codec_if_t *microphone_codec_if = NULL;
 static esp_codec_dev_handle_t speaker_codec_dev = NULL;
 static esp_codec_dev_handle_t microphone_codec_dev = NULL;
+static bool i2s_init_need_tx = true;
+static bool i2s_init_need_rx = true;
+
+static void bsp_log_memory(const char *stage)
+{
+    ESP_LOGI(TAG,
+             "mem[%s]: dma=%u largest_dma=%u min_dma=%u internal8=%u largest_internal8=%u psram8=%u",
+             stage,
+             (unsigned int)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+             (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA),
+             (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+}
 
 #define BSP_ES7210_CODEC_ADDR ES7210_CODEC_DEFAULT_ADDR
 #define BSP_I2S_GPIO_CFG       \
@@ -201,16 +217,27 @@ esp_err_t bsp_sdcard_unmount(void)
 esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config)
 {
     esp_err_t ret = ESP_FAIL;
-    if (i2s_tx_chan && i2s_rx_chan)
+    if ((!i2s_init_need_tx || i2s_tx_chan) && (!i2s_init_need_rx || i2s_rx_chan))
     {
         /* Audio was initialized before */
         return ESP_OK;
     }
 
     /* Setup I2S peripheral */
+    bsp_log_memory("before_i2s_new_channel");
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(CONFIG_BSP_I2S_NUM, I2S_ROLE_MASTER);
     chan_cfg.auto_clear = true; // Auto clear the legacy data in the DMA buffer
-    BSP_ERROR_CHECK_RETURN_ERR(i2s_new_channel(&chan_cfg, &i2s_tx_chan, &i2s_rx_chan));
+    chan_cfg.dma_desc_num = 3;
+    chan_cfg.dma_frame_num = 128;
+
+    i2s_chan_handle_t *tx_chan = i2s_init_need_tx && i2s_tx_chan == NULL ? &i2s_tx_chan : NULL;
+    i2s_chan_handle_t *rx_chan = i2s_init_need_rx && i2s_rx_chan == NULL ? &i2s_rx_chan : NULL;
+    ret = i2s_new_channel(&chan_cfg, tx_chan, rx_chan);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "I2S new channel failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    bsp_log_memory("after_i2s_new_channel");
 
     /* Setup I2S channels */
     const i2s_std_config_t std_cfg_default = BSP_I2S_DUPLEX_MONO_CFG(22050);
@@ -220,33 +247,38 @@ esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config)
         p_i2s_cfg = i2s_config;
     }
 
-    if (i2s_tx_chan != NULL)
+    if (tx_chan != NULL && i2s_tx_chan != NULL)
     {
         ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(i2s_tx_chan, p_i2s_cfg), err, TAG, "I2S channel initialization failed");
         ESP_GOTO_ON_ERROR(i2s_channel_enable(i2s_tx_chan), err, TAG, "I2S enabling failed");
         i2s_tx_enabled = true;
     }
-    if (i2s_rx_chan != NULL)
+    if (rx_chan != NULL && i2s_rx_chan != NULL)
     {
         ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(i2s_rx_chan, p_i2s_cfg), err, TAG, "I2S channel initialization failed");
         ESP_GOTO_ON_ERROR(i2s_channel_enable(i2s_rx_chan), err, TAG, "I2S enabling failed");
         i2s_rx_enabled = true;
     }
 
-    audio_codec_i2s_cfg_t tx_i2s_cfg = {
-        .port = CONFIG_BSP_I2S_NUM,
-        .tx_handle = i2s_tx_chan,
-    };
-    i2s_tx_data_if = audio_codec_new_i2s_data(&tx_i2s_cfg);
-    BSP_NULL_CHECK_GOTO(i2s_tx_data_if, err);
+    if (i2s_init_need_tx && i2s_tx_data_if == NULL) {
+        audio_codec_i2s_cfg_t tx_i2s_cfg = {
+            .port = CONFIG_BSP_I2S_NUM,
+            .tx_handle = i2s_tx_chan,
+        };
+        i2s_tx_data_if = audio_codec_new_i2s_data(&tx_i2s_cfg);
+        BSP_NULL_CHECK_GOTO(i2s_tx_data_if, err);
+    }
 
-    audio_codec_i2s_cfg_t rx_i2s_cfg = {
-        .port = CONFIG_BSP_I2S_NUM,
-        .rx_handle = i2s_rx_chan,
-    };
-    i2s_rx_data_if = audio_codec_new_i2s_data(&rx_i2s_cfg);
-    BSP_NULL_CHECK_GOTO(i2s_rx_data_if, err);
+    if (i2s_init_need_rx && i2s_rx_data_if == NULL) {
+        audio_codec_i2s_cfg_t rx_i2s_cfg = {
+            .port = CONFIG_BSP_I2S_NUM,
+            .rx_handle = i2s_rx_chan,
+        };
+        i2s_rx_data_if = audio_codec_new_i2s_data(&rx_i2s_cfg);
+        BSP_NULL_CHECK_GOTO(i2s_rx_data_if, err);
+    }
 
+    bsp_log_memory("after_i2s_init");
     return ESP_OK;
 
 err:
@@ -291,11 +323,21 @@ esp_codec_dev_handle_t bsp_audio_codec_speaker_init(void)
     if (i2s_tx_data_if == NULL)
     {
         /* Initilize I2C */
-        BSP_ERROR_CHECK_RETURN_NULL(bsp_i2c_init());
+        if (bsp_i2c_init() != ESP_OK) {
+            return NULL;
+        }
         /* Configure I2S peripheral and Power Amplifier */
-        BSP_ERROR_CHECK_RETURN_NULL(bsp_audio_init(NULL));
+        i2s_init_need_tx = true;
+        i2s_init_need_rx = false;
+        if (bsp_audio_init(NULL) != ESP_OK) {
+            i2s_init_need_rx = true;
+            return NULL;
+        }
+        i2s_init_need_rx = true;
     }
-    assert(i2s_tx_data_if);
+    if (i2s_tx_data_if == NULL) {
+        return NULL;
+    }
 
     speaker_gpio_if = audio_codec_new_gpio();
 
@@ -346,11 +388,21 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void)
     if (i2s_rx_data_if == NULL)
     {
         /* Initilize I2C */
-        BSP_ERROR_CHECK_RETURN_NULL(bsp_i2c_init());
+        if (bsp_i2c_init() != ESP_OK) {
+            return NULL;
+        }
         /* Configure I2S peripheral and Power Amplifier */
-        BSP_ERROR_CHECK_RETURN_NULL(bsp_audio_init(NULL));
+        i2s_init_need_tx = false;
+        i2s_init_need_rx = true;
+        if (bsp_audio_init(NULL) != ESP_OK) {
+            i2s_init_need_tx = true;
+            return NULL;
+        }
+        i2s_init_need_tx = true;
     }
-    assert(i2s_rx_data_if);
+    if (i2s_rx_data_if == NULL) {
+        return NULL;
+    }
 
     audio_codec_i2c_cfg_t i2c_cfg = {
         .port = BSP_I2C_NUM,
@@ -614,11 +666,19 @@ esp_err_t bsp_touch_new(const bsp_touch_config_t *config, esp_lcd_touch_handle_t
 
 static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
 {
+    const uint32_t transfer_pixels = cfg->trans_size > 0
+                                         ? cfg->trans_size
+                                         : BSP_LCD_H_RES * CONFIG_BSP_LCD_RGB_BOUNCE_BUFFER_HEIGHT;
     const bsp_display_config_t disp_config = {
-        .max_transfer_sz = BSP_LCD_H_RES * BSP_LCD_V_RES * BSP_LCD_BITS_PER_PIXEL / 8,
+        .max_transfer_sz = transfer_pixels * BSP_LCD_BITS_PER_PIXEL / 8,
     };
 
+    ESP_LOGI(TAG, "LCD transfer: pixels=%lu bytes=%lu",
+             (unsigned long)transfer_pixels,
+             (unsigned long)disp_config.max_transfer_sz);
+    bsp_log_memory("before_lcd_new");
     BSP_ERROR_CHECK_RETURN_NULL(bsp_display_new(&disp_config, &panel_handle, &io_handle));
+    bsp_log_memory("after_lcd_new");
 
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = io_handle,

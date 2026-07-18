@@ -15,3 +15,10 @@ esp_err_t platform_input_get_event(platform_input_event_t *event, uint32_t timeo
     };
     return ESP_OK;
 }
+
+bool platform_input_is_pressed(platform_input_id_t input)
+{
+    smartwatch_board_button_t button =
+        input == PLATFORM_INPUT_POWER ? SMARTWATCH_BUTTON_POWER : SMARTWATCH_BUTTON_BOOT;
+    return smartwatch_board_button_is_pressed(button);
+}

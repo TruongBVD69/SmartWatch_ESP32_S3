@@ -2,11 +2,11 @@
 
 #include "audio_service.h"
 #include "battery_service.h"
+#include "ble_service.h"
 #include "sensor_service.h"
 #include "service_manager.h"
 #include "storage_service.h"
 #include "time_service.h"
-#include "ble_service.h"
 #include "wifi_service.h"
 
 esp_err_t services_init(void)

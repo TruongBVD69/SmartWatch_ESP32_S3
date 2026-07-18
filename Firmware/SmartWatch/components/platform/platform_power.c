@@ -8,6 +8,7 @@
 
 static const char *TAG = "platform_power";
 static const uint64_t GPIO0_MASK = (1ULL << GPIO_NUM_0);
+static uint32_t last_light_sleep_wakeup_causes;
 static platform_wakeup_cause_t wakeup_cause = {
     .reason = PLATFORM_WAKE_REASON_COLD_BOOT,
 };
@@ -131,6 +132,7 @@ esp_err_t platform_power_enter_deep_sleep(uint32_t wake_timer_ms)
 
 esp_err_t platform_power_enter_light_sleep(uint32_t wake_timer_ms)
 {
+    last_light_sleep_wakeup_causes = 0;
     ESP_RETURN_ON_ERROR(esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL),
                         TAG, "clear wake sources failed");
 
@@ -154,6 +156,10 @@ esp_err_t platform_power_enter_light_sleep(uint32_t wake_timer_ms)
     esp_err_t err = esp_light_sleep_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Light sleep failed: %s", esp_err_to_name(err));
+    } else {
+        last_light_sleep_wakeup_causes = esp_sleep_get_wakeup_causes();
+        ESP_LOGD(TAG, "Light sleep wake bitmap=0x%lx",
+                 (unsigned long)last_light_sleep_wakeup_causes);
     }
 
     // Clean up wakeup configurations
@@ -162,4 +168,9 @@ esp_err_t platform_power_enter_light_sleep(uint32_t wake_timer_ms)
     gpio_wakeup_disable(GPIO_NUM_38);
 
     return err;
+}
+
+bool platform_power_last_light_sleep_woke_by_gpio(void)
+{
+    return (last_light_sleep_wakeup_causes & BIT(ESP_SLEEP_WAKEUP_GPIO)) != 0;
 }

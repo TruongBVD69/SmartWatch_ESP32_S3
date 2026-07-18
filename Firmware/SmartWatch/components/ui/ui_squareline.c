@@ -467,13 +467,15 @@ void ui_squareline_launcher_setup(void)
     launcher_set_button(ui_btnsettings, "Settings", true);
     launcher_set_button(ui_btndiagnostics, "Diagnostics", true);
     launcher_set_button(ui_btnabout, "WatchFace", true);
-    launcher_set_button(ui_btnmusic, "Music", false);
-    launcher_set_button(ui_btnrecorder, "Recorder", false);
+    launcher_set_button(ui_btnmusic, "Music", true);
+    launcher_set_button(ui_btnrecorder, "Camera", true);
     launcher_set_button(ui_btnxiaozhi, "XiaoZhi", false);
 
     ui_squareline_bind_open_app(ui_btnsettings, APP_ID_SETTINGS);
     ui_squareline_bind_open_app(ui_btndiagnostics, APP_ID_DIAGNOSTICS);
     ui_squareline_bind_open_app(ui_btnabout, APP_ID_WATCHFACE);
+    ui_squareline_bind_open_app(ui_btnmusic, APP_ID_MUSIC);
+    ui_squareline_bind_open_app(ui_btnrecorder, APP_ID_CAMERA);
 
     launcher_configured = true;
 }

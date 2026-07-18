@@ -8,6 +8,7 @@ idf_component_register(
         "videoplayer_app.c"
         "music_app.c"
         "ota_app.c"
+        "camera_app.c"
     INCLUDE_DIRS "include"
     REQUIRES kernel services ui
     PRIV_REQUIRES esp_app_format esp_hw_support esp_new_jpeg avi_player esp_http_client app_update

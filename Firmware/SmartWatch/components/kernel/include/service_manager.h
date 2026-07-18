@@ -41,6 +41,8 @@ typedef struct {
 esp_err_t service_manager_init(void);
 esp_err_t service_manager_register(const service_t *service);
 esp_err_t service_manager_start_all(void);
+esp_err_t service_manager_start(const char *name);
+esp_err_t service_manager_stop(const char *name);
 size_t service_manager_count(void);
 size_t service_manager_degraded_count(void);
 size_t service_manager_failed_count(void);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -23,3 +24,4 @@ typedef struct {
 } platform_input_event_t;
 
 esp_err_t platform_input_get_event(platform_input_event_t *event, uint32_t timeout_ms);
+bool platform_input_is_pressed(platform_input_id_t input);

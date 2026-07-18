@@ -1,4 +1,10 @@
 dependencies:
+  avi_player:
+    dependencies: []
+    source:
+      path: components/third_party/avi_player
+      type: local
+    version: 1.0.0
   cube32esp/xpowerslib:
     component_hash: 2514666cb8528bfd155d57b8e9f8b7eea2f8d5ceec8de1a937a063106d8c266e
     dependencies:
@@ -21,20 +27,6 @@ dependencies:
       path: components/third_party/esp_lcd_touch_ft3168
       type: local
     version: 1.0.0
-  espressif/avi_player:
-    component_hash: be9241b87809129b1e0281d17ece646d8b4b1303aa372d0ccedf57a32e4368ff
-    dependencies:
-    - name: idf
-      require: private
-      version: '>=4.4'
-    - name: espressif/cmake_utilities
-      registry_url: https://components.espressif.com
-      require: private
-      version: 0.*
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    version: 1.0.0
   espressif/cmake_utilities:
     component_hash: 351350613ceafba240b761b4ea991e0f231ac7a9f59a9ee901f751bddc0bb18f
     dependencies:
@@ -42,7 +34,7 @@ dependencies:
       require: private
       version: '>=4.1'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 0.5.3
   espressif/esp_codec_dev:
@@ -141,11 +133,11 @@ dependencies:
     - esp32h4
     version: 1.0.2
   espressif/usb:
-    component_hash: 1d90d7c7b0682dbfcc36f47cf5acf224a5cfb850a62f39cd86d3159cfec12a81
+    component_hash: 6c2cff118141dbbca181d0d27d71801fdddfc78f7ac03ae43f6e5a8cbd89cb99
     dependencies:
     - name: idf
       require: private
-      version: '>=5.4'
+      version: '>=5.5.3'
     source:
       registry_url: https://components.espressif.com/
       type: service
@@ -156,7 +148,7 @@ dependencies:
     - esp32p4
     - esp32h4
     - linux
-    version: 1.4.1
+    version: 1.5.0
   idf:
     source:
       type: idf
@@ -185,6 +177,7 @@ direct_dependencies:
 - esp32_s3_touch_amoled_2_06
 - esp_lcd_touch_ft3168
 - espressif/avi_player
+- espressif/cmake_utilities
 - espressif/esp_codec_dev
 - espressif/esp_lcd_co5300
 - espressif/esp_lcd_panel_io_additions
@@ -196,6 +189,6 @@ direct_dependencies:
 - lvgl/lvgl
 - pcf85063a
 - qmi8658
-manifest_hash: 3f214aba9c509aef2cd3fa68309f1545468c38038f92e09d7732eccefc89ece7
+manifest_hash: e61522bbbf51d33c891c3e68c2b42167201d1e2ade0e067535554f9dae8db635
 target: esp32s3
 version: 3.0.0

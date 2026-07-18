@@ -6,6 +6,7 @@
 #include "bsp/esp32_s3_touch_amoled_2_06.h"
 #include "driver/gpio.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -25,9 +26,26 @@ static smartwatch_board_status_t status;
 static QueueHandle_t button_queue;
 static QueueHandle_t power_event_queue;
 
-#define SMARTWATCH_DISPLAY_TARGET_BUFFER_LINES 180
+#ifndef SMARTWATCH_LVGL_DRAW_BUFFER_LINES
+#define SMARTWATCH_LVGL_DRAW_BUFFER_LINES 80
+#endif
+#ifndef SMARTWATCH_LCD_TRANSFER_LINES
+#define SMARTWATCH_LCD_TRANSFER_LINES 20
+#endif
 #define SMARTWATCH_DISPLAY_DOUBLE_BUFFER       1
-#define SMARTWATCH_DISPLAY_BOUNCE_LINES        60
+
+static void board_log_memory(const char *stage)
+{
+    ESP_LOGI(TAG,
+             "mem[%s]: dma=%u largest_dma=%u min_dma=%u internal8=%u largest_internal8=%u psram8=%u",
+             stage,
+             (unsigned int)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+             (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA),
+             (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+}
 
 #define SMARTWATCH_TOUCH_WAKE_GPIO BSP_LCD_TOUCH_INT
 
@@ -252,19 +270,20 @@ esp_err_t smartwatch_board_init(const smartwatch_board_config_t *config)
 
     if (config->init_display) {
         ESP_LOGI(TAG, "Initializing display/LVGL");
+        board_log_memory("before_display");
         lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
         lvgl_cfg.task_priority = 6;
         lvgl_cfg.task_stack = 12288;
         lvgl_cfg.task_affinity = SMARTWATCH_CORE_WORKER;
-        lvgl_cfg.task_max_sleep_ms = 1;
+        lvgl_cfg.task_max_sleep_ms = 5;
 
         const bsp_display_cfg_t display_cfg = {
             .lvgl_port_cfg = lvgl_cfg,
-            .buffer_size = BSP_LCD_H_RES * SMARTWATCH_DISPLAY_TARGET_BUFFER_LINES,
+            .buffer_size = BSP_LCD_H_RES * SMARTWATCH_LVGL_DRAW_BUFFER_LINES,
             .double_buffer = SMARTWATCH_DISPLAY_DOUBLE_BUFFER,
-            .trans_size = BSP_LCD_H_RES * SMARTWATCH_DISPLAY_BOUNCE_LINES,
+            .trans_size = BSP_LCD_H_RES * SMARTWATCH_LCD_TRANSFER_LINES,
             .flags = {
-                .buff_dma = true,
+                .buff_dma = false,
                 .buff_spiram = true,
             },
         };
@@ -274,6 +293,11 @@ esp_err_t smartwatch_board_init(const smartwatch_board_config_t *config)
             return ESP_FAIL;
         }
         ESP_LOGI(TAG, "Display/LVGL ready");
+        ESP_LOGI(TAG, "Display buffers: lvgl_draw_lines=%d transfer_lines=%d double=%d psram_canvas=1",
+                 SMARTWATCH_LVGL_DRAW_BUFFER_LINES,
+                 SMARTWATCH_LCD_TRANSFER_LINES,
+                 SMARTWATCH_DISPLAY_DOUBLE_BUFFER);
+        board_log_memory("after_lvgl");
         status.display_ready = true;
         status.touch_ready = (bsp_display_get_input_dev() != NULL);
         ESP_LOGI(TAG, "Touch ready=%d", status.touch_ready);

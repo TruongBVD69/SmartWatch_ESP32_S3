@@ -20,6 +20,10 @@
 #include "ui_theme.h"
 #include "ui_squareline.h"
 #include "audio_service.h"
+#include "wifi_service.h"
+#include "ble_service.h"
+#include "esp_event.h"
+#include "event_bus.h"
 
 #define SETTINGS_SCREEN_WIDTH 410
 #define SETTINGS_SCREEN_HEIGHT 502
@@ -57,6 +61,8 @@ typedef enum {
     SETTINGS_MAIN = 0,
     SETTINGS_DISPLAY,
     SETTINGS_SOUND,
+    SETTINGS_WIFI,
+    SETTINGS_BLUETOOTH,
     SETTINGS_POWER,
     SETTINGS_SYSTEM,
     SETTINGS_ABOUT,
@@ -147,6 +153,8 @@ static char about_serial_value[24];
 static void settings_show_main(void);
 static void settings_show_display(void);
 static void settings_show_sound(void);
+static void settings_show_wifi(void);
+static void settings_show_bluetooth(void);
 static void settings_show_power(void);
 static void settings_show_system(void);
 static void settings_show_about(void);
@@ -170,6 +178,8 @@ static void settings_page_title(settings_page_t page)
     switch (page) {
     case SETTINGS_DISPLAY: lv_label_set_text(title_label, "Display"); break;
     case SETTINGS_SOUND: lv_label_set_text(title_label, "Sound"); break;
+    case SETTINGS_WIFI: lv_label_set_text(title_label, "Wi-Fi"); break;
+    case SETTINGS_BLUETOOTH: lv_label_set_text(title_label, "Bluetooth"); break;
     case SETTINGS_POWER: lv_label_set_text(title_label, "Power"); break;
     case SETTINGS_SYSTEM: lv_label_set_text(title_label, "System"); break;
     case SETTINGS_ABOUT: lv_label_set_text(title_label, "About"); break;
@@ -701,6 +711,8 @@ static void settings_open_page(lv_event_t *event)
     switch (item->target_page) {
     case SETTINGS_DISPLAY: settings_show_display(); break;
     case SETTINGS_SOUND: settings_show_sound(); break;
+    case SETTINGS_WIFI: settings_show_wifi(); break;
+    case SETTINGS_BLUETOOTH: settings_show_bluetooth(); break;
     case SETTINGS_POWER: settings_show_power(); break;
     case SETTINGS_SYSTEM: settings_show_system(); break;
     case SETTINGS_ABOUT: settings_show_about(); break;
@@ -803,6 +815,8 @@ static void settings_show_current_page(void)
     switch (current_page) {
     case SETTINGS_DISPLAY: settings_show_display(); break;
     case SETTINGS_SOUND: settings_show_sound(); break;
+    case SETTINGS_WIFI: settings_show_wifi(); break;
+    case SETTINGS_BLUETOOTH: settings_show_bluetooth(); break;
     case SETTINGS_POWER: settings_show_power(); break;
     case SETTINGS_SYSTEM: settings_show_system(); break;
     case SETTINGS_ABOUT: settings_show_about(); break;
@@ -1085,19 +1099,426 @@ static void settings_update_about_values(void)
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
+static bool settings_active = false;
+static bool settings_wifi_events_subscribed = false;
+static bool text_input_is_ble_name = false;
+static lv_obj_t *input_textarea = NULL;
+static char pending_wifi_ssid[33] = {0};
+static wifi_scan_result_t wifi_scan_results[WIFI_SERVICE_MAX_SCAN_RESULTS];
+static size_t wifi_scan_count = 0;
+static bool wifi_scan_in_progress = false;
+
+static void text_input_event_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_obj_t *ta = (lv_obj_t *)lv_event_get_user_data(e);
+    if (code == LV_EVENT_READY) {
+        const char *txt = lv_textarea_get_text(ta);
+        if (text_input_is_ble_name) {
+            ble_service_set_device_name(txt);
+            settings_show_osd("BLE Name Saved");
+        } else {
+            wifi_service_connect(pending_wifi_ssid, txt);
+            settings_show_osd("Connecting...");
+        }
+        lv_obj_add_flag(overlay_container, LV_OBJ_FLAG_HIDDEN);
+        settings_show_current_page();
+    } else if (code == LV_EVENT_CANCEL) {
+        lv_obj_add_flag(overlay_container, LV_OBJ_FLAG_HIDDEN);
+        settings_show_current_page();
+    }
+}
+
+static void settings_open_text_input(const char *title, const char *default_text, bool password, bool is_ble)
+{
+    if (!overlay_container) return;
+    lv_obj_clean(overlay_container);
+    lv_obj_remove_flag(overlay_container, LV_OBJ_FLAG_HIDDEN);
+
+    text_input_is_ble_name = is_ble;
+
+    // Title
+    lv_obj_t *lbl = lv_label_create(overlay_container);
+    lv_label_set_text(lbl, title);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lbl, &ui_font_Title, 0);
+    lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, 15);
+
+    // Text Area
+    input_textarea = lv_textarea_create(overlay_container);
+    lv_textarea_set_text(input_textarea, default_text ? default_text : "");
+    lv_textarea_set_password_mode(input_textarea, password);
+    lv_textarea_set_one_line(input_textarea, true);
+    lv_obj_set_width(input_textarea, SETTINGS_CONTAINER_WIDTH - 20);
+    lv_obj_align(input_textarea, LV_ALIGN_TOP_MID, 0, 50);
+
+    // Keyboard
+    lv_obj_t *kb = lv_keyboard_create(overlay_container);
+    lv_obj_set_size(kb, SETTINGS_CONTAINER_WIDTH, 200);
+    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, -10);
+    lv_keyboard_set_textarea(kb, input_textarea);
+    lv_obj_add_event_cb(kb, text_input_event_cb, LV_EVENT_ALL, input_textarea);
+}
+
+static void wifi_toggle_event_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = lv_event_get_target(e);
+    bool state = lv_obj_has_state(obj, LV_STATE_CHECKED);
+    ui_sound_try_play_tap();
+    if (state) {
+        service_manager_start("Wi-Fi Service");
+        settings_show_osd("Wi-Fi Switched On");
+    } else {
+        service_manager_stop("Wi-Fi Service");
+        settings_show_osd("Wi-Fi Switched Off");
+    }
+    settings_show_wifi();
+}
+
+static void wifi_connect_row_cb(lv_event_t *e)
+{
+    const char *ssid = (const char *)lv_event_get_user_data(e);
+    if (ssid == NULL) return;
+    ui_sound_try_play_tap();
+    strncpy(pending_wifi_ssid, ssid, sizeof(pending_wifi_ssid) - 1);
+    pending_wifi_ssid[sizeof(pending_wifi_ssid) - 1] = '\0';
+    settings_open_text_input("Enter Password", "", true, false);
+}
+
+static void wifi_disconnect_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_sound_try_play_tap();
+    wifi_service_disconnect();
+    settings_show_osd("Disconnecting...");
+    settings_show_wifi();
+}
+
+static void wifi_scan_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_sound_try_play_tap();
+    wifi_service_scan_async();
+    settings_show_osd("Scanning...");
+}
+
+static void settings_show_wifi(void)
+{
+    settings_begin_page(SETTINGS_WIFI);
+
+    bool wifi_enabled = wifi_service_is_enabled();
+
+    lv_obj_t *toggle_row = lv_obj_create(settings_container);
+    lv_obj_set_size(toggle_row, SETTINGS_CONTAINER_WIDTH, SETTINGS_ITEM_HEIGHT);
+    lv_obj_set_style_radius(toggle_row, SETTINGS_ITEM_RADIUS, 0);
+    lv_obj_set_style_bg_color(toggle_row, lv_color_hex(0x1C1C1E), 0);
+    lv_obj_set_style_border_width(toggle_row, 0, 0);
+    lv_obj_clear_flag(toggle_row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lbl = lv_label_create(toggle_row);
+    lv_label_set_text(lbl, "Wi-Fi");
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lbl, &ui_font_Title, 0);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 16, 0);
+
+    lv_obj_t *sw = lv_switch_create(toggle_row);
+    lv_obj_align(sw, LV_ALIGN_RIGHT_MID, -16, 0);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(0x007AFF), LV_PART_INDICATOR);
+    if (wifi_enabled) {
+        lv_obj_add_state(sw, LV_STATE_CHECKED);
+    } else {
+        lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    }
+    lv_obj_add_event_cb(sw, wifi_toggle_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    if (wifi_enabled) {
+        if (wifi_service_is_connected()) {
+            const char *connected_ssid = wifi_service_get_connected_ssid();
+            char conn_lbl_text[64];
+            snprintf(conn_lbl_text, sizeof(conn_lbl_text), "%s", connected_ssid ? connected_ssid : "Connected");
+
+            lv_obj_t *conn_row = lv_obj_create(settings_container);
+            lv_obj_set_size(conn_row, SETTINGS_CONTAINER_WIDTH, SETTINGS_ITEM_HEIGHT);
+            lv_obj_set_style_radius(conn_row, SETTINGS_ITEM_RADIUS, 0);
+            lv_obj_set_style_bg_color(conn_row, lv_color_hex(0x1C1C1E), 0);
+            lv_obj_set_style_border_width(conn_row, 0, 0);
+            lv_obj_clear_flag(conn_row, LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *lbl_conn = lv_label_create(conn_row);
+            lv_label_set_text(lbl_conn, conn_lbl_text);
+            lv_obj_set_style_text_color(lbl_conn, lv_color_hex(0x30D158), 0);
+            lv_obj_set_style_text_font(lbl_conn, &ui_font_Subtitle, 0);
+            lv_obj_align(lbl_conn, LV_ALIGN_LEFT_MID, 16, 0);
+
+            lv_obj_t *disc_btn = lv_button_create(conn_row);
+            lv_obj_set_size(disc_btn, 80, 36);
+            lv_obj_align(disc_btn, LV_ALIGN_RIGHT_MID, -16, 0);
+            lv_obj_set_style_bg_color(disc_btn, lv_color_hex(0xFF3B30), 0);
+            lv_obj_add_event_cb(disc_btn, wifi_disconnect_cb, LV_EVENT_CLICKED, NULL);
+
+            lv_obj_t *disc_lbl = lv_label_create(disc_btn);
+            lv_label_set_text(disc_lbl, "Forget");
+            lv_obj_center(disc_lbl);
+        }
+
+        lv_obj_t *scan_row = lv_obj_create(settings_container);
+        lv_obj_set_size(scan_row, SETTINGS_CONTAINER_WIDTH, SETTINGS_ITEM_HEIGHT);
+        lv_obj_set_style_radius(scan_row, SETTINGS_ITEM_RADIUS, 0);
+        lv_obj_set_style_bg_color(scan_row, lv_color_hex(0x1C1C1E), 0);
+        lv_obj_set_style_border_width(scan_row, 0, 0);
+        lv_obj_clear_flag(scan_row, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *scan_btn = lv_button_create(scan_row);
+        lv_obj_set_size(scan_btn, SETTINGS_CONTAINER_WIDTH - 32, 40);
+        lv_obj_center(scan_btn);
+        lv_obj_set_style_bg_color(scan_btn, lv_color_hex(0x007AFF), 0);
+        lv_obj_add_event_cb(scan_btn, wifi_scan_cb, LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t *scan_lbl = lv_label_create(scan_btn);
+        lv_label_set_text(scan_lbl, "Scan Networks");
+        lv_obj_center(scan_lbl);
+
+        for (size_t i = 0; i < wifi_scan_count; ++i) {
+            lv_obj_t *net_row = lv_obj_create(settings_container);
+            lv_obj_set_size(net_row, SETTINGS_CONTAINER_WIDTH, SETTINGS_ITEM_HEIGHT);
+            lv_obj_set_style_radius(net_row, SETTINGS_ITEM_RADIUS, 0);
+            lv_obj_set_style_bg_color(net_row, lv_color_hex(0x1C1C1E), 0);
+            lv_obj_set_style_border_width(net_row, 0, 0);
+            lv_obj_clear_flag(net_row, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(net_row, LV_OBJ_FLAG_CLICKABLE);
+
+            static char net_ssids[WIFI_SERVICE_MAX_SCAN_RESULTS][33];
+            strncpy(net_ssids[i], wifi_scan_results[i].ssid, 32);
+            net_ssids[i][32] = '\0';
+            lv_obj_add_event_cb(net_row, wifi_connect_row_cb, LV_EVENT_CLICKED, net_ssids[i]);
+
+            lv_obj_t *net_lbl = lv_label_create(net_row);
+            lv_label_set_text(net_lbl, wifi_scan_results[i].ssid);
+            lv_obj_set_style_text_color(net_lbl, lv_color_hex(0xFFFFFF), 0);
+            lv_obj_set_style_text_font(net_lbl, &ui_font_Title, 0);
+            lv_obj_align(net_lbl, LV_ALIGN_LEFT_MID, 16, 0);
+
+            lv_obj_t *rssi_lbl = lv_label_create(net_row);
+            char rssi_str[32];
+            snprintf(rssi_str, sizeof(rssi_str), "%d dBm %s", wifi_scan_results[i].rssi,
+                     wifi_scan_results[i].secure ? " (Secure)" : "");
+            lv_label_set_text(rssi_lbl, rssi_str);
+            lv_obj_set_style_text_color(rssi_lbl, lv_color_hex(0x8E8E93), 0);
+            lv_obj_set_style_text_font(rssi_lbl, &ui_font_Subtitle, 0);
+            lv_obj_align(rssi_lbl, LV_ALIGN_RIGHT_MID, -16, 0);
+        }
+    }
+
+    settings_animate_container();
+}
+
+static void ble_toggle_event_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = lv_event_get_target(e);
+    bool state = lv_obj_has_state(obj, LV_STATE_CHECKED);
+    ui_sound_try_play_tap();
+    if (state) {
+        service_manager_start("ble");
+        settings_show_osd("Bluetooth Enabled");
+    } else {
+        service_manager_stop("ble");
+        settings_show_osd("Bluetooth Disabled");
+    }
+    settings_show_bluetooth();
+}
+
+static void ble_rename_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_sound_try_play_tap();
+    settings_open_text_input("Device Name", ble_service_get_device_name(), false, true);
+}
+
+static void settings_show_bluetooth(void)
+{
+    settings_begin_page(SETTINGS_BLUETOOTH);
+
+    bool ble_enabled = ble_service_is_enabled();
+
+    lv_obj_t *toggle_row = lv_obj_create(settings_container);
+    lv_obj_set_size(toggle_row, SETTINGS_CONTAINER_WIDTH, SETTINGS_ITEM_HEIGHT);
+    lv_obj_set_style_radius(toggle_row, SETTINGS_ITEM_RADIUS, 0);
+    lv_obj_set_style_bg_color(toggle_row, lv_color_hex(0x1C1C1E), 0);
+    lv_obj_set_style_border_width(toggle_row, 0, 0);
+    lv_obj_clear_flag(toggle_row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lbl = lv_label_create(toggle_row);
+    lv_label_set_text(lbl, "Bluetooth");
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lbl, &ui_font_Title, 0);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 16, 0);
+
+    lv_obj_t *sw = lv_switch_create(toggle_row);
+    lv_obj_align(sw, LV_ALIGN_RIGHT_MID, -16, 0);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(0x5856D6), LV_PART_INDICATOR);
+    if (ble_enabled) {
+        lv_obj_add_state(sw, LV_STATE_CHECKED);
+    } else {
+        lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    }
+    lv_obj_add_event_cb(sw, ble_toggle_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    if (ble_enabled) {
+        lv_obj_t *name_row = lv_obj_create(settings_container);
+        lv_obj_set_size(name_row, SETTINGS_CONTAINER_WIDTH, SETTINGS_ITEM_HEIGHT);
+        lv_obj_set_style_radius(name_row, SETTINGS_ITEM_RADIUS, 0);
+        lv_obj_set_style_bg_color(name_row, lv_color_hex(0x1C1C1E), 0);
+        lv_obj_set_style_border_width(name_row, 0, 0);
+        lv_obj_clear_flag(name_row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(name_row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(name_row, ble_rename_cb, LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t *name_title = lv_label_create(name_row);
+        lv_label_set_text(name_title, "Device Name");
+        lv_obj_set_style_text_color(name_title, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_font(name_title, &ui_font_Title, 0);
+        lv_obj_align(name_title, LV_ALIGN_LEFT_MID, 16, -10);
+
+        lv_obj_t *name_val = lv_label_create(name_row);
+        lv_label_set_text(name_val, ble_service_get_device_name());
+        lv_obj_set_style_text_color(name_val, lv_color_hex(0x8E8E93), 0);
+        lv_obj_set_style_text_font(name_val, &ui_font_Subtitle, 0);
+        lv_obj_align(name_val, LV_ALIGN_LEFT_MID, 16, 12);
+
+        lv_obj_t *status_row = lv_obj_create(settings_container);
+        lv_obj_set_size(status_row, SETTINGS_CONTAINER_WIDTH, SETTINGS_ITEM_HEIGHT);
+        lv_obj_set_style_radius(status_row, SETTINGS_ITEM_RADIUS, 0);
+        lv_obj_set_style_bg_color(status_row, lv_color_hex(0x1C1C1E), 0);
+        lv_obj_set_style_border_width(status_row, 0, 0);
+        lv_obj_clear_flag(status_row, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *status_title = lv_label_create(status_row);
+        lv_label_set_text(status_title, "Status");
+        lv_obj_set_style_text_color(status_title, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_font(status_title, &ui_font_Title, 0);
+        lv_obj_align(status_title, LV_ALIGN_LEFT_MID, 16, 0);
+
+        lv_obj_t *status_val = lv_label_create(status_row);
+        ble_state_t state = ble_service_get_state();
+        const char *status_str = "Disconnected";
+        if (state == BLE_STATE_CONNECTED) {
+            status_str = "Connected";
+        } else if (state == BLE_STATE_ADVERTISING) {
+            status_str = "Advertising...";
+        }
+        lv_label_set_text(status_val, status_str);
+        lv_obj_set_style_text_color(status_val, lv_color_hex(0x8E8E93), 0);
+        lv_obj_set_style_text_font(status_val, &ui_font_Subtitle, 0);
+        lv_obj_align(status_val, LV_ALIGN_RIGHT_MID, -16, 0);
+    }
+
+    settings_animate_container();
+}
+
+static void settings_wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    const event_wifi_t *event = (const event_wifi_t *)data;
+    if (event == NULL) return;
+
+    if (event->type == WIFI_SERVICE_EVENT_SCAN_STARTED) {
+        wifi_scan_in_progress = true;
+    } else if (event->type == WIFI_SERVICE_EVENT_SCAN_DONE) {
+        wifi_scan_in_progress = false;
+        wifi_scan_count = event->scan_count > WIFI_SERVICE_MAX_SCAN_RESULTS
+                              ? WIFI_SERVICE_MAX_SCAN_RESULTS
+                              : event->scan_count;
+        if (wifi_scan_count > 0) {
+            memcpy(wifi_scan_results, event->scan_results,
+                   wifi_scan_count * sizeof(wifi_scan_results[0]));
+        }
+    }
+
+    if (settings_active && current_page == SETTINGS_WIFI && ui_manager_lock(100)) {
+        settings_show_wifi();
+        ui_manager_unlock();
+    }
+}
+
+static void settings_subscribe_wifi_events(void)
+{
+    if (!settings_wifi_events_subscribed) {
+        if (event_bus_subscribe(EVENT_WIFI, settings_wifi_event_handler, NULL) == ESP_OK) {
+            settings_wifi_events_subscribed = true;
+        }
+    }
+}
+
+static void settings_unsubscribe_wifi_events(void)
+{
+    if (settings_wifi_events_subscribed) {
+        if (event_bus_unsubscribe(EVENT_WIFI, settings_wifi_event_handler) == ESP_OK) {
+            settings_wifi_events_subscribed = false;
+        }
+    }
+}
+
 static void settings_show_main(void)
 {
-    static const settings_item_t items[] = {
-        {.icon = LV_SYMBOL_IMAGE, .title = "Display", .subtitle = "Brightness and wake behavior",
-         .callback = settings_open_page, .target_page = SETTINGS_DISPLAY, .icon_bg_color = 0x007AFF},
-        {.icon = LV_SYMBOL_AUDIO, .title = "Sound", .subtitle = "Speaker and microphone profile",
-         .callback = settings_open_page, .target_page = SETTINGS_SOUND, .icon_bg_color = 0xFF2D55},
-        {.icon = LV_SYMBOL_POWER, .title = "Power", .subtitle = "Battery and sleep controls",
-         .callback = settings_open_page, .target_page = SETTINGS_POWER, .icon_bg_color = 0x34C759},
-        {.icon = LV_SYMBOL_SETTINGS, .title = "System", .subtitle = "Language, storage, developer",
-         .callback = settings_open_page, .target_page = SETTINGS_SYSTEM, .icon_bg_color = 0x5856D6},
-        {.icon = "i", .title = "About", .subtitle = "Device and firmware information",
-         .callback = settings_open_page, .target_page = SETTINGS_ABOUT, .icon_bg_color = 0xFF9500},
+    // Retrieve dynamic values for subtitles using static buffers to prevent static analyzer lifetime warnings
+    static char wifi_sub[48];
+    if (!wifi_service_is_enabled()) {
+        snprintf(wifi_sub, sizeof(wifi_sub), "Off");
+    } else if (wifi_service_is_connected()) {
+        const char *ssid = wifi_service_get_connected_ssid();
+        if (ssid != NULL && ssid[0] != '\0') {
+            snprintf(wifi_sub, sizeof(wifi_sub), "%s", ssid);
+        } else {
+            snprintf(wifi_sub, sizeof(wifi_sub), "Connected");
+        }
+    } else if (wifi_service_get_state() == WIFI_STATE_CONNECTING) {
+        snprintf(wifi_sub, sizeof(wifi_sub), "Connecting...");
+    } else {
+        snprintf(wifi_sub, sizeof(wifi_sub), "Disconnected");
+    }
+
+    static char ble_sub[48];
+    if (!ble_service_is_enabled()) {
+        snprintf(ble_sub, sizeof(ble_sub), "Off");
+    } else {
+        ble_state_t state = ble_service_get_state();
+        if (state == BLE_STATE_CONNECTED) {
+            snprintf(ble_sub, sizeof(ble_sub), "Audio and phone");
+        } else if (state == BLE_STATE_ADVERTISING) {
+            snprintf(ble_sub, sizeof(ble_sub), "Advertising...");
+        } else {
+            snprintf(ble_sub, sizeof(ble_sub), "Disconnected");
+        }
+    }
+
+    static char display_sub[48];
+    const session_config_t session_cfg = session_manager_get_config();
+    snprintf(display_sub, sizeof(display_sub), "Brightness %u%%", session_cfg.active_brightness);
+
+    static char power_sub[48];
+    platform_power_status_t power = {0};
+    if (battery_service_get(&power) == ESP_OK) {
+        snprintf(power_sub, sizeof(power_sub), "Battery %d%%%s",
+                 power.battery_percent, power.charging ? " (Charging)" : "");
+    } else {
+        snprintf(power_sub, sizeof(power_sub), "Battery and sleep");
+    }
+
+    // Smartphone-inspired items list
+    static settings_item_t items[] = {
+        {.icon = LV_SYMBOL_WIFI, .title = "Wi-Fi", .subtitle = wifi_sub,
+         .callback = settings_open_page, .target_page = SETTINGS_WIFI, .icon_bg_color = 0x007AFF}, // Blue
+        {.icon = LV_SYMBOL_BLUETOOTH, .title = "Bluetooth", .subtitle = ble_sub,
+         .callback = settings_open_page, .target_page = SETTINGS_BLUETOOTH, .icon_bg_color = 0x5856D6}, // Indigo/Purple
+        {.icon = LV_SYMBOL_AUDIO, .title = "Audio", .subtitle = "Speaker, mic, volume",
+         .callback = settings_open_page, .target_page = SETTINGS_SOUND, .icon_bg_color = 0xFF9500}, // Orange
+        {.icon = LV_SYMBOL_IMAGE, .title = "Display", .subtitle = display_sub,
+         .callback = settings_open_page, .target_page = SETTINGS_DISPLAY, .icon_bg_color = 0x34C759}, // Green
+        {.icon = LV_SYMBOL_POWER, .title = "Power", .subtitle = power_sub,
+         .callback = settings_open_page, .target_page = SETTINGS_POWER, .icon_bg_color = 0x00C7BE}, // Teal
+        {.icon = LV_SYMBOL_SETTINGS, .title = "System", .subtitle = "Storage, OTA, reset",
+         .callback = settings_open_page, .target_page = SETTINGS_SYSTEM, .icon_bg_color = 0xFF3B30}, // Red
+        {.icon = "i", .title = "About", .subtitle = "Device and firmware",
+         .callback = settings_open_page, .target_page = SETTINGS_ABOUT, .icon_bg_color = 0x8E8E93}, // Grey
     };
 
     settings_show_items(SETTINGS_MAIN, items, sizeof(items) / sizeof(items[0]));
@@ -1298,6 +1719,8 @@ static esp_err_t settings_enter(void *param)
     if (!ui_manager_lock(500)) {
         return ESP_ERR_TIMEOUT;
     }
+    settings_active = true;
+    settings_subscribe_wifi_events();
     settings_show_main();
     ui_manager_unlock();
     return screen_manager_show(screen);
@@ -1305,6 +1728,8 @@ static esp_err_t settings_enter(void *param)
 
 static esp_err_t settings_pause(void)
 {
+    settings_active = false;
+    settings_unsubscribe_wifi_events();
     return ESP_OK;
 }
 
@@ -1313,6 +1738,8 @@ static esp_err_t settings_resume(void)
     if (!ui_manager_lock(500)) {
         return ESP_ERR_TIMEOUT;
     }
+    settings_active = true;
+    settings_subscribe_wifi_events();
     settings_show_main();
     ui_manager_unlock();
     return screen_manager_show(screen);
@@ -1340,5 +1767,7 @@ bool settings_app_handle_back(void)
         }
         return true;
     }
+    settings_active = false;
+    settings_unsubscribe_wifi_events();
     return false;
 }

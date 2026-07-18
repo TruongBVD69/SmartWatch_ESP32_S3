@@ -160,7 +160,8 @@ static void health_task(void *arg)
                 }
             }
 
-            if (runtime[i].state != SERVICE_STATE_READY) {
+            if (runtime[i].state != SERVICE_STATE_READY &&
+                runtime[i].state != SERVICE_STATE_STOPPED) {
                 uint32_t retry_in_ms = 0;
                 if (runtime[i].next_retry_ms > 0 && runtime[i].next_retry_ms > now_ms()) {
                     retry_in_ms = runtime[i].next_retry_ms - now_ms();
@@ -255,6 +256,30 @@ esp_err_t service_manager_start_all(void)
         return ESP_ERR_NO_MEM;
     }
     return critical_err;
+}
+
+esp_err_t service_manager_start(const char *name)
+{
+    if (name == NULL) return ESP_ERR_INVALID_ARG;
+    for (size_t i = 0; i < service_count; ++i) {
+        if (strcmp(runtime[i].name, name) != 0) continue;
+        if (runtime[i].state == SERVICE_STATE_READY) {
+            return ESP_OK;
+        }
+        return start_service(i, false);
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t service_manager_stop(const char *name)
+{
+    if (name == NULL) return ESP_ERR_INVALID_ARG;
+    for (size_t i = 0; i < service_count; ++i) {
+        if (strcmp(runtime[i].name, name) != 0) continue;
+        runtime[i].next_retry_ms = 0;
+        return stop_service(i);
+    }
+    return ESP_ERR_NOT_FOUND;
 }
 
 size_t service_manager_count(void) { return service_count; }

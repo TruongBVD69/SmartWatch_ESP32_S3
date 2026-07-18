@@ -33,6 +33,10 @@ typedef struct {
 } event_ble_t;
 
 esp_err_t ble_service_send_media_command(uint8_t command);
+ble_state_t ble_service_get_state(void);
+bool ble_service_is_enabled(void);
+esp_err_t ble_service_set_device_name(const char *name);
+const char *ble_service_get_device_name(void);
 
 // Media command codes (sent from watch to phone)
 #define BLE_MEDIA_CMD_PLAY_PAUSE   1
@@ -40,5 +44,6 @@ esp_err_t ble_service_send_media_command(uint8_t command);
 #define BLE_MEDIA_CMD_PREV         3
 #define BLE_MEDIA_CMD_VOL_UP       4
 #define BLE_MEDIA_CMD_VOL_DOWN     5
+#define BLE_MEDIA_CMD_CAMERA_SHUTTER BLE_MEDIA_CMD_VOL_UP
 
 const service_t *ble_service_descriptor(void);

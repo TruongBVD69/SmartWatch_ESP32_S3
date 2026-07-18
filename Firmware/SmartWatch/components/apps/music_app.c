@@ -38,6 +38,12 @@ static void ble_event_handler(void *arg, esp_event_base_t base, int32_t id, void
             lv_label_set_text(status_label, "Connected");
             lv_obj_set_style_text_color(status_label, ui_theme_success(), 0);
         }
+        if (title_label) {
+            lv_label_set_text(title_label, "Phone Connected");
+        }
+        if (artist_label) {
+            lv_label_set_text(artist_label, "Waiting for media metadata");
+        }
         break;
     case BLE_EVENT_DISCONNECTED:
         is_ble_connected = false;
@@ -130,7 +136,7 @@ static esp_err_t music_init(void)
 
     // Song Title
     title_label = lv_label_create(card);
-    lv_label_set_text(title_label, "No Connection");
+    lv_label_set_text(title_label, is_ble_connected ? "Phone Connected" : "No Connection");
     lv_obj_set_width(title_label, 230);
     lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_color(title_label, ui_theme_text_primary(), 0);
@@ -139,7 +145,7 @@ static esp_err_t music_init(void)
 
     // Artist Name
     artist_label = lv_label_create(card);
-    lv_label_set_text(artist_label, "Pair watch with phone");
+    lv_label_set_text(artist_label, is_ble_connected ? "Waiting for media metadata" : "Pair watch with phone");
     lv_obj_set_width(artist_label, 230);
     lv_label_set_long_mode(artist_label, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_color(artist_label, ui_theme_text_secondary(), 0);
@@ -240,7 +246,7 @@ static esp_err_t music_enter(void *param)
 {
     (void)param;
     event_bus_subscribe(EVENT_BLE, ble_event_handler, NULL);
-    return ESP_OK;
+    return screen_manager_show(screen);
 }
 
 static esp_err_t music_exit(void)

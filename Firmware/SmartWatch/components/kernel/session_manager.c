@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "platform_input.h"
 #include "platform_display.h"
 #include "platform_power.h"
 #include "platform_touch.h"
@@ -259,6 +260,25 @@ static void session_wake_locked(session_reason_t reason)
     session_transition_locked(SESSION_STATE_ACTIVE, reason);
 }
 
+static bool session_wakeup_input_active(void)
+{
+    return platform_power_last_light_sleep_woke_by_gpio() ||
+           platform_touch_wakeup_pending() ||
+           platform_input_is_pressed(PLATFORM_INPUT_BOOT) ||
+           platform_input_is_pressed(PLATFORM_INPUT_POWER);
+}
+
+static void session_block_pressed_wakeup_button(void)
+{
+    if (platform_input_is_pressed(PLATFORM_INPUT_BOOT)) {
+        wake_input_blocked = true;
+        wake_input_blocked_id = PLATFORM_INPUT_BOOT;
+    } else if (platform_input_is_pressed(PLATFORM_INPUT_POWER)) {
+        wake_input_blocked = true;
+        wake_input_blocked_id = PLATFORM_INPUT_POWER;
+    }
+}
+
 static bool session_should_block_input_locked(const platform_input_event_t *input)
 {
     if (!wake_input_blocked || input == NULL || input->input != wake_input_blocked_id) {
@@ -353,10 +373,15 @@ static void session_task(void *arg)
 
         if (session.state == SESSION_STATE_SLEEP_REQUESTED && !should_deep_sleep) {
             xSemaphoreGive(state_lock);
-            platform_power_enter_light_sleep(1000);
+            if (external_power_present) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            } else {
+                platform_power_enter_light_sleep(1000);
+            }
             if (xSemaphoreTake(state_lock, portMAX_DELAY) == pdTRUE) {
-                if (platform_touch_wakeup_pending()) {
+                if (session_wakeup_input_active()) {
                     session_wake_locked(SESSION_REASON_INPUT);
+                    session_block_pressed_wakeup_button();
                 }
                 xSemaphoreGive(state_lock);
             }

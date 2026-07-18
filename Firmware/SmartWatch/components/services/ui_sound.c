@@ -3,9 +3,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "audio_service.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -20,7 +22,10 @@ static const char *SILENT_MODE_KEY = "set_silent";
 
 enum {
     SMARTWATCH_CORE_SYSTEM = 0,
+    SMARTWATCH_CORE_UI = 1,
 };
+
+#define UI_SOUND_PRIORITY (tskIDLE_PRIORITY + 1)
 
 typedef struct {
     uint16_t audio_format;
@@ -40,6 +45,13 @@ typedef struct {
     float fixed_volume;
     int64_t min_gap_us;
 } ui_sound_config_t;
+
+typedef struct {
+    uint8_t *data;
+    uint32_t size;
+    wav_info_t info;
+    bool valid;
+} ui_sound_cache_t;
 
 static const char *BOOT_SOUND_PATHS[] = {
     "/sdcard/audio/boot/boot.wav",
@@ -75,8 +87,10 @@ static const ui_sound_config_t SOUND_CONFIGS[UI_SOUND_MAX] = {
 };
 
 static TaskHandle_t ui_sound_task_handle;
+static volatile bool ui_sound_cancel_requested;
 static int64_t last_play_us[UI_SOUND_MAX];
 static int64_t last_mount_failure_us;
+static ui_sound_cache_t sound_cache[UI_SOUND_MAX];
 #define MOUNT_RETRY_US (5 * 1000 * 1000)
 
 static uint16_t read_le16(const uint8_t *data)
@@ -198,6 +212,104 @@ static const char *find_sound_path(ui_sound_t sound, const ui_sound_config_t *cf
     return NULL;
 }
 
+static uint32_t ui_sound_cache_size_limit(const ui_sound_config_t *cfg, const wav_info_t *info)
+{
+    uint64_t bytes_per_sec = (uint64_t)info->sample_rate_hz * info->channels *
+                             (info->bits_per_sample / 8U);
+    uint64_t max_bytes = (bytes_per_sec * (uint64_t)cfg->max_duration_us) / 1000000ULL;
+    if (max_bytes == 0 || max_bytes > info->data_size) {
+        max_bytes = info->data_size;
+    }
+    return (uint32_t)max_bytes;
+}
+
+static esp_err_t ui_sound_load_cache(ui_sound_t sound, const ui_sound_config_t *cfg)
+{
+    ui_sound_cache_t *cache = &sound_cache[sound];
+    if (cache->valid) {
+        return ESP_OK;
+    }
+
+    bool mounted_here = false;
+    bool sd_locked = storage_service_lock(5000);
+    if (!sd_locked) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    if (!storage_service_sd_is_mounted()) {
+        const int64_t now_us = esp_timer_get_time();
+        if (last_mount_failure_us != 0 && (now_us - last_mount_failure_us) < MOUNT_RETRY_US) {
+            storage_service_unlock();
+            return ESP_ERR_INVALID_STATE;
+        }
+
+        esp_err_t err = storage_service_mount_sd();
+        if (err != ESP_OK) {
+            last_mount_failure_us = now_us;
+            ESP_LOGW(TAG, "SD mount failed: %s", esp_err_to_name(err));
+            storage_service_unlock();
+            return err;
+        }
+        mounted_here = true;
+        last_mount_failure_us = 0;
+    }
+
+    const char *path = find_sound_path(sound, cfg);
+    if (path == NULL) {
+        ESP_LOGW(TAG, "Sound file not found for type %d", (int)sound);
+        storage_service_unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        ESP_LOGW(TAG, "Sound open failed: %s", path);
+        storage_service_unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    wav_info_t info = {0};
+    esp_err_t err = parse_wav(file, &info);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Unsupported WAV %s (%s). Expected PCM 16-bit mono 16kHz",
+                 path, esp_err_to_name(err));
+        fclose(file);
+        storage_service_unlock();
+        return err;
+    }
+
+    uint32_t cache_size = ui_sound_cache_size_limit(cfg, &info);
+    uint8_t *data = heap_caps_malloc(cache_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (data == NULL) {
+        data = heap_caps_malloc(cache_size, MALLOC_CAP_8BIT);
+    }
+    if (data == NULL) {
+        fclose(file);
+        storage_service_unlock();
+        return ESP_ERR_NO_MEM;
+    }
+
+    size_t read_len = fread(data, 1, cache_size, file);
+    fclose(file);
+    storage_service_unlock();
+    (void)mounted_here;
+
+    if (read_len == 0) {
+        heap_caps_free(data);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    cache->data = data;
+    cache->size = (uint32_t)read_len;
+    cache->info = info;
+    cache->valid = true;
+    ESP_LOGI(TAG, "Cached sound %d in %s memory, %u bytes",
+             (int)sound,
+             heap_caps_get_allocated_size(data) > 0 ? "PSRAM/internal" : "RAM",
+             (unsigned)cache->size);
+    return ESP_OK;
+}
+
 static void ui_sound_task(void *arg)
 {
     ui_sound_t sound = (ui_sound_t)(uintptr_t)arg;
@@ -210,41 +322,10 @@ static void ui_sound_task(void *arg)
         goto done;
     }
 
-    bool mounted_here = false;
-    if (!storage_service_sd_is_mounted()) {
-        const int64_t now_us = esp_timer_get_time();
-        if (last_mount_failure_us != 0 && (now_us - last_mount_failure_us) < MOUNT_RETRY_US) {
-            goto done;
-        }
-
-        esp_err_t err = storage_service_mount_sd();
-        if (err != ESP_OK) {
-            last_mount_failure_us = now_us;
-            ESP_LOGW(TAG, "SD mount failed: %s", esp_err_to_name(err));
-            goto done;
-        }
-        mounted_here = true;
-        last_mount_failure_us = 0;
-    }
-
-    const char *path = find_sound_path(sound, cfg);
-    if (path == NULL) {
-        ESP_LOGW(TAG, "Sound file not found for type %d", (int)sound);
-        goto cleanup_mount;
-    }
-
-    FILE *file = fopen(path, "rb");
-    if (file == NULL) {
-        ESP_LOGW(TAG, "Sound open failed: %s", path);
-        goto cleanup_mount;
-    }
-
-    wav_info_t info = {0};
-    esp_err_t err = parse_wav(file, &info);
+    esp_err_t err = ui_sound_load_cache(sound, cfg);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Unsupported WAV %s (%s). Expected PCM 16-bit mono 16kHz",
-                 path, esp_err_to_name(err));
-        goto cleanup_file;
+        ESP_LOGW(TAG, "Sound cache load failed: %s", esp_err_to_name(err));
+        goto done;
     }
 
     const platform_audio_config_t config = PLATFORM_AUDIO_CONFIG_DEFAULT();
@@ -255,31 +336,30 @@ static void ui_sound_task(void *arg)
         } else {
             ESP_LOGW(TAG, "Audio start failed: %s", esp_err_to_name(err));
         }
-        goto cleanup_file;
+        goto done;
     }
 
     const float volume_percent = ui_sound_get_volume(cfg);
     (void)audio_service_set_volume(volume_percent);
-    ESP_LOGI(TAG, "Playing %s at %.0f%%", path, (double)volume_percent);
+    ESP_LOGI(TAG, "Playing cached sound %d at %.0f%%", (int)sound, (double)volume_percent);
 
-    uint8_t buffer[512];
-    uint32_t remaining = info.data_size;
+    const ui_sound_cache_t *cache = &sound_cache[sound];
+    uint32_t offset = 0;
     int64_t deadline_us = esp_timer_get_time() + cfg->max_duration_us;
-    while (remaining > 0) {
-        if (esp_timer_get_time() >= deadline_us) {
+    while (offset < cache->size) {
+        if (ui_sound_cancel_requested || esp_timer_get_time() >= deadline_us) {
             break;
         }
-        size_t chunk = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
-        size_t read_len = fread(buffer, 1, chunk, file);
-        if (read_len == 0) {
-            break;
+        size_t chunk = cache->size - offset;
+        if (chunk > 512) {
+            chunk = 512;
         }
-        err = audio_service_write(buffer, read_len);
+        err = audio_service_write(cache->data + offset, chunk);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Audio write failed: %s", esp_err_to_name(err));
             break;
         }
-        remaining -= (uint32_t)read_len;
+        offset += (uint32_t)chunk;
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 
@@ -287,15 +367,8 @@ static void ui_sound_task(void *arg)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Audio stop failed: %s", esp_err_to_name(err));
     }
-
-cleanup_file:
-    fclose(file);
-
-cleanup_mount:
-    // Keep the SD card mounted permanently to avoid mount latency on subsequent playbacks.
-    (void)mounted_here;
-
 done:
+    ui_sound_cancel_requested = false;
     ui_sound_task_handle = NULL;
     vTaskDelete(NULL);
 }
@@ -317,9 +390,10 @@ void ui_sound_play(ui_sound_t sound)
     }
 
     last_play_us[sound] = now_us;
+    ui_sound_cancel_requested = false;
     BaseType_t ok = xTaskCreatePinnedToCore(ui_sound_task, "ui_sound", 4096, (void *)(uintptr_t)sound,
-                                            tskIDLE_PRIORITY + 1, &ui_sound_task_handle,
-                                            SMARTWATCH_CORE_SYSTEM);
+                                            UI_SOUND_PRIORITY, &ui_sound_task_handle,
+                                            SMARTWATCH_CORE_UI);
     if (ok != pdPASS) {
         ui_sound_task_handle = NULL;
         ESP_LOGW(TAG, "Failed to create ui_sound task");
@@ -334,4 +408,14 @@ void ui_sound_play_boot(void)
 void ui_sound_try_play_tap(void)
 {
     ui_sound_play(UI_SOUND_TAP);
+}
+
+void ui_sound_stop(void)
+{
+    ui_sound_cancel_requested = true;
+    (void)audio_service_stop();
+
+    for (int i = 0; i < 50 && ui_sound_task_handle != NULL; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
 }

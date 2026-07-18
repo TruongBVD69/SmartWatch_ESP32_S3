@@ -1,5 +1,6 @@
 #include "sensor_service.h"
 
+#include <inttypes.h>
 #include <math.h>
 #include <string.h>
 #include <sys/param.h>
@@ -10,6 +11,8 @@
 #include "freertos/portmacro.h"
 #include "freertos/task.h"
 #include "logger.h"
+#include "storage_manager.h"
+#include "time_service.h"
 
 static const char *TAG = "sensor_service";
 enum {
@@ -39,6 +42,12 @@ static bool last_published_walking;
 #define STEP_ACTIVITY_GATE                  0.025f
 #define SENSOR_EVENT_PERIOD_MS              500
 #define SENSOR_DEBUG_LOG_PERIOD_MS          10000
+#define STEP_DATE_CHECK_PERIOD_MS           60000
+#define STEP_DATE_RETRY_PERIOD_MS           1000
+#define STEP_SAVE_PERIOD_MS                 30000
+#define STEP_SAVE_DELTA                     20U
+#define STEP_STORAGE_KEY_COUNT              "steps_count"
+#define STEP_STORAGE_KEY_DATE               "steps_date"
 
 typedef struct {
     bool initialized;
@@ -61,6 +70,10 @@ typedef struct {
 
 static pedometer_state_t pedometer;
 static uint32_t last_debug_log_ms;
+static uint32_t active_step_date;
+static uint32_t last_saved_step_count;
+static uint32_t last_step_save_ms;
+static uint32_t last_step_date_check_ms;
 
 static float clampf(float value, float min_value, float max_value)
 {
@@ -72,6 +85,110 @@ static float clampf(float value, float min_value, float max_value)
 static uint32_t sensor_now_ms(void)
 {
     return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+static uint32_t step_date_from_datetime(const platform_datetime_t *datetime)
+{
+    if (datetime == NULL || datetime->year == 0 || datetime->month == 0 ||
+        datetime->month > 12 || datetime->day == 0 || datetime->day > 31) {
+        return 0;
+    }
+    return ((uint32_t)datetime->year * 10000U) +
+           ((uint32_t)datetime->month * 100U) +
+           (uint32_t)datetime->day;
+}
+
+static uint32_t step_current_date(void)
+{
+    platform_datetime_t datetime = {0};
+    if (time_service_get(&datetime) != ESP_OK) {
+        return 0;
+    }
+    return step_date_from_datetime(&datetime);
+}
+
+static void step_persist_count(uint32_t count, uint32_t date)
+{
+    if (date == 0) {
+        return;
+    }
+    (void)storage_manager_set_u32(STEP_STORAGE_KEY_DATE, date);
+    (void)storage_manager_set_u32(STEP_STORAGE_KEY_COUNT, count);
+    last_saved_step_count = count;
+    last_step_save_ms = sensor_now_ms();
+}
+
+static void step_load_persisted(void)
+{
+    const uint32_t today = step_current_date();
+    uint32_t saved_date = 0;
+    uint32_t saved_count = 0;
+
+    active_step_date = today;
+    if (today == 0) {
+        return;
+    }
+
+    if (storage_manager_get_u32(STEP_STORAGE_KEY_DATE, &saved_date) == ESP_OK &&
+        storage_manager_get_u32(STEP_STORAGE_KEY_COUNT, &saved_count) == ESP_OK &&
+        saved_date == today) {
+        pedometer.step_count = saved_count;
+        last_saved_step_count = saved_count;
+        return;
+    }
+
+    pedometer.step_count = 0;
+    step_persist_count(0, today);
+}
+
+static void step_rollover_if_needed(uint32_t now_ms)
+{
+    const uint32_t check_period_ms =
+        active_step_date == 0 ? STEP_DATE_RETRY_PERIOD_MS : STEP_DATE_CHECK_PERIOD_MS;
+    if ((now_ms - last_step_date_check_ms) < check_period_ms) {
+        return;
+    }
+    last_step_date_check_ms = now_ms;
+
+    const uint32_t today = step_current_date();
+    if (today == 0) {
+        return;
+    }
+    if (active_step_date == 0) {
+        active_step_date = today;
+        return;
+    }
+    if (today == active_step_date) {
+        return;
+    }
+
+    taskENTER_CRITICAL(&sensor_lock);
+    pedometer.step_count = 0;
+    pedometer.cadence_spm = 0;
+    pedometer.confidence = 0;
+    pedometer.walking = false;
+    pedometer.recent_count = 0;
+    taskEXIT_CRITICAL(&sensor_lock);
+
+    active_step_date = today;
+    step_persist_count(0, today);
+    last_published_step_count = UINT32_MAX;
+    last_event_publish_ms = 0;
+    LOGI(TAG, "Step count reset for new day: %" PRIu32, today);
+}
+
+static void step_save_if_needed(uint32_t step_count, uint32_t now_ms)
+{
+    if (active_step_date == 0) {
+        return;
+    }
+    if (step_count == last_saved_step_count) {
+        return;
+    }
+    if ((step_count - last_saved_step_count) >= STEP_SAVE_DELTA ||
+        (now_ms - last_step_save_ms) >= STEP_SAVE_PERIOD_MS) {
+        step_persist_count(step_count, active_step_date);
+    }
 }
 
 static void pedometer_reset_runtime(pedometer_state_t *state)
@@ -276,6 +393,7 @@ static void sensor_task(void *arg)
                                          latest.gyro_y * latest.gyro_y +
                                          latest.gyro_z * latest.gyro_z);
             const uint32_t now_ms = sensor_now_ms();
+            step_rollover_if_needed(now_ms);
             taskENTER_CRITICAL(&sensor_lock);
             (void)pedometer_process_sample(&pedometer, &latest, accel_mag, gyro_mag, now_ms);
             const event_sensor_t event = {
@@ -292,6 +410,7 @@ static void sensor_task(void *arg)
             const uint8_t confidence = pedometer.confidence;
             const bool walking = pedometer.walking;
             taskEXIT_CRITICAL(&sensor_lock);
+            step_save_if_needed(step_count, now_ms);
             const bool state_changed = step_count != last_published_step_count ||
                                        confidence != last_published_confidence ||
                                        walking != last_published_walking;
@@ -323,6 +442,11 @@ static void sensor_task(void *arg)
 static esp_err_t sensor_init(void)
 {
     memset(&pedometer, 0, sizeof(pedometer));
+    active_step_date = 0;
+    last_saved_step_count = 0;
+    last_step_save_ms = 0;
+    last_step_date_check_ms = 0;
+    step_load_persisted();
     last_event_publish_ms = 0;
     last_published_step_count = 0;
     last_published_confidence = 0;

@@ -8,6 +8,7 @@
 #define APP_HISTORY_DEPTH 8
 
 static const app_t *registry[APP_ID_MAX];
+static bool initialized[APP_ID_MAX];
 static const app_t *current;
 static app_id_t history[APP_HISTORY_DEPTH];
 static size_t history_depth;
@@ -77,6 +78,24 @@ static esp_err_t app_enter(const app_t *app, void *param, bool resumed)
     return err;
 }
 
+static esp_err_t app_ensure_initialized(const app_t *app)
+{
+    if (app == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (initialized[app->id]) {
+        return ESP_OK;
+    }
+    if (app->init != NULL) {
+        esp_err_t err = app->init();
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    initialized[app->id] = true;
+    return ESP_OK;
+}
+
 static esp_err_t app_leave(const app_t *app, bool exiting)
 {
     if (app == NULL) {
@@ -107,7 +126,10 @@ esp_err_t app_manager_init(void)
 {
     current = NULL;
     history_depth = 0;
-    for (size_t i = 0; i < APP_ID_MAX; ++i) registry[i] = NULL;
+    for (size_t i = 0; i < APP_ID_MAX; ++i) {
+        registry[i] = NULL;
+        initialized[i] = false;
+    }
     return ESP_OK;
 }
 
@@ -117,10 +139,6 @@ esp_err_t app_manager_register(const app_t *app)
         return ESP_ERR_INVALID_ARG;
     }
     if (registry[app->id] != NULL) return ESP_ERR_INVALID_STATE;
-    if (app->init != NULL) {
-        esp_err_t err = app->init();
-        if (err != ESP_OK) return err;
-    }
     registry[app->id] = app;
     return ESP_OK;
 }
@@ -130,15 +148,17 @@ esp_err_t app_manager_open(app_id_t id, void *param)
     if (id < 0 || id >= APP_ID_MAX || registry[id] == NULL) return ESP_ERR_NOT_FOUND;
     const app_t *next = registry[id];
     if (current == next) return ESP_OK;
+    esp_err_t err = app_ensure_initialized(next);
+    if (err != ESP_OK) return err;
 
     const app_t *previous = current;
     if (previous != NULL) {
-        esp_err_t err = app_leave(previous, false);
+        err = app_leave(previous, false);
         if (err != ESP_OK) return err;
     }
 
     history_remove(next->id);
-    esp_err_t err = app_enter(next, param, false);
+    err = app_enter(next, param, false);
     if (err != ESP_OK) {
         if (previous != NULL) {
             app_enter(previous, NULL, previous->resume != NULL);
@@ -165,9 +185,13 @@ esp_err_t app_manager_open_root(app_id_t id, void *param)
     if (current == next && history_depth == 0) {
         return ESP_OK;
     }
+    esp_err_t err = app_ensure_initialized(next);
+    if (err != ESP_OK) {
+        return err;
+    }
 
     if (current != NULL) {
-        esp_err_t err = app_leave(current, true);
+        err = app_leave(current, true);
         if (err != ESP_OK) {
             return err;
         }
@@ -175,7 +199,7 @@ esp_err_t app_manager_open_root(app_id_t id, void *param)
 
     history_depth = 0;
     current = NULL;
-    esp_err_t err = app_enter(next, param, false);
+    err = app_enter(next, param, false);
     if (err != ESP_OK) {
         return err;
     }
@@ -190,8 +214,10 @@ esp_err_t app_manager_back(void)
     const app_t *outgoing = current;
     const app_t *previous = history_pop_valid();
     if (previous == NULL) return ESP_ERR_NOT_FOUND;
+    esp_err_t err = app_ensure_initialized(previous);
+    if (err != ESP_OK) return err;
 
-    esp_err_t err = app_leave(outgoing, true);
+    err = app_leave(outgoing, true);
     if (err != ESP_OK) return err;
 
     err = app_enter(previous, NULL, previous->resume != NULL);

@@ -9,3 +9,4 @@ typedef enum {
 void ui_sound_play(ui_sound_t sound);
 void ui_sound_play_boot(void);
 void ui_sound_try_play_tap(void);
+void ui_sound_stop(void);

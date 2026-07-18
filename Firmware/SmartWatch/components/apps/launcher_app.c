@@ -37,6 +37,8 @@ LV_FONT_DECLARE(lv_font_montserrat_32);
 
 static lv_obj_t *screen;
 static lv_obj_t *launcher_container;
+static const char *TAG = "launcher_app";
+static volatile bool launcher_open_in_progress;
 
 
 static const launcher_item_t LAUNCHER_ITEMS[] = {
@@ -46,8 +48,19 @@ static const launcher_item_t LAUNCHER_ITEMS[] = {
     {.icon = LV_SYMBOL_VIDEO, .title = "Video Player", .icon_bg_color = 0x00C7BE, .app_id = APP_ID_VIDEOPLAYER, .enabled = true},
     {.icon = "AI", .title = "XiaoZhi AI", .icon_bg_color = 0xFF2D55, .app_id = APP_ID_XIAOZHI, .enabled = false},
     {.icon = LV_SYMBOL_AUDIO, .title = "Music", .icon_bg_color = 0xFF9500, .app_id = APP_ID_MUSIC, .enabled = true},
-    {.icon = LV_SYMBOL_DIRECTORY, .title = "Recorder", .icon_bg_color = 0x34C759, .app_id = APP_ID_MAX, .enabled = false},
+    {.icon = LV_SYMBOL_IMAGE, .title = "Camera", .icon_bg_color = 0x34C759, .app_id = APP_ID_CAMERA, .enabled = true},
 };
+
+static void launcher_open_async_cb(void *arg)
+{
+    const app_id_t app_id = (app_id_t)(uintptr_t)arg;
+    ESP_LOGI(TAG, "Opening app id=%d", (int)app_id);
+    esp_err_t err = app_manager_open(app_id, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Open app id=%d failed: %s", (int)app_id, esp_err_to_name(err));
+    }
+    launcher_open_in_progress = false;
+}
 
 static void launcher_item_event_cb(lv_event_t *e)
 {
@@ -55,8 +68,17 @@ static void launcher_item_event_cb(lv_event_t *e)
     if (item == NULL || !item->enabled) {
         return;
     }
+    if (launcher_open_in_progress) {
+        ESP_LOGW(TAG, "Open already in progress");
+        return;
+    }
     ui_sound_try_play_tap();
-    app_manager_open(item->app_id, NULL);
+    ESP_LOGI(TAG, "Selected %s app_id=%d", item->title, (int)item->app_id);
+    launcher_open_in_progress = true;
+    if (lv_async_call(launcher_open_async_cb, (void *)(uintptr_t)item->app_id) != LV_RESULT_OK) {
+        launcher_open_in_progress = false;
+        ESP_LOGW(TAG, "Failed to schedule app open");
+    }
 }
 
 static lv_obj_t *launcher_create_item(lv_obj_t *parent, const launcher_item_t *item)
@@ -261,14 +283,18 @@ static void check_and_show_crash_recovery(void)
 static esp_err_t launcher_enter(void *param)
 {
     (void)param;
+    esp_err_t err = screen_manager_show(screen);
+    if (err != ESP_OK) {
+        return err;
+    }
+
     if (ui_manager_lock(200)) {
         launcher_animate_container();
         ui_manager_unlock();
     }
-    
+
     check_and_show_crash_recovery();
-    
-    return screen_manager_show(screen);
+    return ESP_OK;
 }
 
 const app_t *launcher_app_descriptor(void)

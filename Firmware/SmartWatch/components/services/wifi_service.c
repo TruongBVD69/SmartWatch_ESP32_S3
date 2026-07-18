@@ -12,9 +12,16 @@
 static const char *TAG = "wifi_service";
 
 static esp_netif_t *sta_netif = NULL;
-static bool wifi_started = false;
+static bool wifi_initialized = false;
+static bool wifi_enabled = false;
+static bool wifi_scan_in_progress = false;
 static wifi_state_t current_state = WIFI_STATE_DISCONNECTED;
 static char current_ip[16] = {0};
+static wifi_scan_result_t last_scan_results[WIFI_SERVICE_MAX_SCAN_RESULTS];
+static size_t last_scan_count;
+static char connected_ssid[33] = {0};
+
+static esp_err_t wifi_scan_blocking(wifi_scan_result_t *results, size_t max_results, size_t *count);
 
 static void publish_wifi_state(wifi_state_t state, const char *ip)
 {
@@ -27,9 +34,26 @@ static void publish_wifi_state(wifi_state_t state, const char *ip)
     }
     
     event_wifi_t event = {
-        .state = current_state
+        .type = WIFI_SERVICE_EVENT_STATE_CHANGED,
+        .state = current_state,
     };
     strcpy(event.ip_addr, current_ip);
+    event_bus_publish(EVENT_WIFI, &event, sizeof(event), 0);
+}
+
+static void publish_wifi_scan_event(wifi_event_type_t type, esp_err_t status)
+{
+    event_wifi_t event = {
+        .type = type,
+        .state = current_state,
+        .scan_status = status,
+        .scan_count = last_scan_count,
+    };
+    strcpy(event.ip_addr, current_ip);
+    if (last_scan_count > 0) {
+        memcpy(event.scan_results, last_scan_results,
+               last_scan_count * sizeof(last_scan_results[0]));
+    }
     event_bus_publish(EVENT_WIFI, &event, sizeof(event), 0);
 }
 
@@ -37,10 +61,10 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
                               int32_t event_id, void* event_data)
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        ESP_LOGI(TAG, "Wi-Fi STA started, connecting...");
-        esp_wifi_connect();
+        ESP_LOGI(TAG, "Wi-Fi STA started");
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         ESP_LOGI(TAG, "Wi-Fi disconnected");
+        connected_ssid[0] = '\0';
         publish_wifi_state(WIFI_STATE_DISCONNECTED, NULL);
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
@@ -53,32 +77,119 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 
 esp_err_t wifi_service_connect(const char *ssid, const char *password)
 {
-    if (!wifi_started) {
+    if (!wifi_initialized || ssid == NULL || ssid[0] == '\0') {
         return ESP_ERR_INVALID_STATE;
     }
 
     publish_wifi_state(WIFI_STATE_CONNECTING, NULL);
+    strncpy(connected_ssid, ssid, sizeof(connected_ssid) - 1);
+    connected_ssid[sizeof(connected_ssid) - 1] = '\0';
 
     wifi_config_t wifi_config = {0};
     strncpy((char *)wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid) - 1);
     if (password) {
         strncpy((char *)wifi_config.sta.password, password, sizeof(wifi_config.sta.password) - 1);
     }
-    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    wifi_config.sta.threshold.authmode = password != NULL && password[0] != '\0'
+                                              ? WIFI_AUTH_WPA_PSK
+                                              : WIFI_AUTH_OPEN;
 
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "set mode failed");
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_config), TAG, "set config failed");
-    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start failed");
+    if (!wifi_enabled) {
+        ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start failed");
+        wifi_enabled = true;
+    }
+    ESP_RETURN_ON_ERROR(esp_wifi_connect(), TAG, "connect failed");
     
     return ESP_OK;
 }
 
 esp_err_t wifi_service_disconnect(void)
 {
-    if (!wifi_started) {
+    if (!wifi_initialized || !wifi_enabled) {
         return ESP_ERR_INVALID_STATE;
     }
     return esp_wifi_disconnect();
+}
+
+esp_err_t wifi_service_scan(wifi_scan_result_t *results, size_t max_results, size_t *count)
+{
+    return wifi_scan_blocking(results, max_results, count);
+}
+
+static esp_err_t wifi_scan_blocking(wifi_scan_result_t *results, size_t max_results, size_t *count)
+{
+    if (!wifi_initialized || results == NULL || count == NULL || max_results == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *count = 0;
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "set mode failed");
+    if (!wifi_enabled) {
+        ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start failed");
+        wifi_enabled = true;
+    }
+
+    wifi_scan_config_t scan_config = {0};
+    esp_err_t err = esp_wifi_scan_start(&scan_config, true);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    uint16_t ap_count = 0;
+    ESP_RETURN_ON_ERROR(esp_wifi_scan_get_ap_num(&ap_count), TAG, "scan count failed");
+    if (ap_count == 0) {
+        return ESP_OK;
+    }
+
+    wifi_ap_record_t ap_records[WIFI_SERVICE_MAX_SCAN_RESULTS] = {0};
+    uint16_t fetch_count = ap_count > WIFI_SERVICE_MAX_SCAN_RESULTS
+                               ? WIFI_SERVICE_MAX_SCAN_RESULTS
+                               : ap_count;
+    ESP_RETURN_ON_ERROR(esp_wifi_scan_get_ap_records(&fetch_count, ap_records),
+                        TAG, "scan records failed");
+
+    size_t out_count = fetch_count > max_results ? max_results : fetch_count;
+    for (size_t i = 0; i < out_count; ++i) {
+        strncpy(results[i].ssid, (const char *)ap_records[i].ssid, sizeof(results[i].ssid) - 1);
+        results[i].ssid[sizeof(results[i].ssid) - 1] = '\0';
+        results[i].rssi = ap_records[i].rssi;
+        results[i].channel = ap_records[i].primary;
+        results[i].secure = ap_records[i].authmode != WIFI_AUTH_OPEN;
+    }
+    *count = out_count;
+    return ESP_OK;
+}
+
+static void wifi_scan_task(void *arg)
+{
+    (void)arg;
+    memset(last_scan_results, 0, sizeof(last_scan_results));
+    last_scan_count = 0;
+    publish_wifi_scan_event(WIFI_SERVICE_EVENT_SCAN_STARTED, ESP_OK);
+
+    esp_err_t err = wifi_scan_blocking(last_scan_results, WIFI_SERVICE_MAX_SCAN_RESULTS,
+                                       &last_scan_count);
+    wifi_scan_in_progress = false;
+    publish_wifi_scan_event(WIFI_SERVICE_EVENT_SCAN_DONE, err);
+    vTaskDelete(NULL);
+}
+
+esp_err_t wifi_service_scan_async(void)
+{
+    if (!wifi_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (wifi_scan_in_progress) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    wifi_scan_in_progress = true;
+    if (xTaskCreatePinnedToCore(wifi_scan_task, "wifi_scan", 4096, NULL, 4, NULL, 0) != pdPASS) {
+        wifi_scan_in_progress = false;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
 }
 
 bool wifi_service_is_connected(void)
@@ -86,8 +197,28 @@ bool wifi_service_is_connected(void)
     return current_state == WIFI_STATE_CONNECTED;
 }
 
+bool wifi_service_is_enabled(void)
+{
+    return wifi_initialized && wifi_enabled;
+}
+
+wifi_state_t wifi_service_get_state(void)
+{
+    return current_state;
+}
+
+const char *wifi_service_get_connected_ssid(void)
+{
+    if (current_state == WIFI_STATE_CONNECTED) {
+        return connected_ssid;
+    }
+    return NULL;
+}
+
 static esp_err_t wifi_init(void)
 {
+    if (wifi_initialized) return ESP_OK;
+
     esp_err_t err = esp_netif_init();
     if (err != ESP_OK) return err;
 
@@ -117,25 +248,33 @@ static esp_err_t wifi_init(void)
     err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
     if (err != ESP_OK) return err;
 
-    wifi_started = true;
+    wifi_initialized = true;
     return ESP_OK;
 }
 
 static esp_err_t wifi_start(void)
 {
+    if (!wifi_initialized) return ESP_ERR_INVALID_STATE;
+    if (wifi_enabled) return ESP_OK;
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "set mode failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start failed");
+    wifi_enabled = true;
     return ESP_OK;
 }
 
 static esp_err_t wifi_stop(void)
 {
-    if (!wifi_started) return ESP_OK;
+    if (!wifi_initialized || !wifi_enabled) return ESP_OK;
+    esp_wifi_disconnect();
     esp_wifi_stop();
+    wifi_enabled = false;
+    publish_wifi_state(WIFI_STATE_DISCONNECTED, NULL);
     return ESP_OK;
 }
 
 static esp_err_t wifi_health_check(void)
 {
-    return wifi_started ? ESP_OK : ESP_ERR_INVALID_STATE;
+    return wifi_initialized ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 const service_t *wifi_service_descriptor(void)

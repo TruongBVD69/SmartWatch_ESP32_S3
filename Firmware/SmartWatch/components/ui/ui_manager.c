@@ -5,7 +5,9 @@
 #include "ui_squareline.h"
 #include "ui_theme.h"
 
+#if LV_USE_SYSMON && LV_USE_PERF_MONITOR
 static bool perf_monitor_initialized;
+#endif
 
 esp_err_t ui_init(void)
 {
@@ -13,10 +15,12 @@ esp_err_t ui_init(void)
     if (!platform_display_lock(1000)) return ESP_ERR_TIMEOUT;
     ui_theme_init();
     esp_err_t err = ui_squareline_init();
+#if LV_USE_SYSMON && LV_USE_PERF_MONITOR
     if (err == ESP_OK && !perf_monitor_initialized) {
         lv_sysmon_show_performance(NULL);
         perf_monitor_initialized = true;
     }
+#endif
     platform_display_unlock();
     return err;
 }

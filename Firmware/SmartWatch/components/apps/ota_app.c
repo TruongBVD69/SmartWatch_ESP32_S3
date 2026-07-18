@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_http_client.h"
+#include "esp_heap_caps.h"
 #include "esp_partition.h"
 #include "esp_system.h"
 #include "event_bus.h"
@@ -18,6 +19,7 @@ static const char *TAG = "ota_app";
 #define OTA_WIFI_SSID      "SmartWatch_AP"
 #define OTA_WIFI_PASSWORD  "12345678"
 #define OTA_UPDATE_URL     "http://192.168.1.100:8000/firmware.bin"
+#define OTA_DOWNLOAD_BUFFER_SIZE 4096
 
 static lv_obj_t *screen;
 static lv_obj_t *status_lbl;
@@ -135,7 +137,11 @@ static void ota_update_task(void *pvParameter)
 
     update_status_in_ui("Downloading update...", ui_theme_accent());
 
-    char *upgrade_data_buf = malloc(1024);
+    char *upgrade_data_buf = heap_caps_malloc(OTA_DOWNLOAD_BUFFER_SIZE,
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (upgrade_data_buf == NULL) {
+        upgrade_data_buf = heap_caps_malloc(OTA_DOWNLOAD_BUFFER_SIZE, MALLOC_CAP_8BIT);
+    }
     if (upgrade_data_buf == NULL) {
         ESP_LOGE(TAG, "Failed to allocate download buffer");
         update_status_in_ui("Out of memory", ui_theme_danger());
@@ -148,7 +154,7 @@ static void ota_update_task(void *pvParameter)
 
     int binary_file_length = 0;
     while (1) {
-        int data_read = esp_http_client_read(client, upgrade_data_buf, 1024);
+        int data_read = esp_http_client_read(client, upgrade_data_buf, OTA_DOWNLOAD_BUFFER_SIZE);
         if (data_read < 0) {
             ESP_LOGE(TAG, "Error: SSL data read error");
             break;
@@ -320,7 +326,7 @@ static esp_err_t ota_enter(void *param)
 {
     (void)param;
     event_bus_subscribe(EVENT_WIFI, wifi_event_handler, NULL);
-    return ESP_OK;
+    return screen_manager_show(screen);
 }
 
 static esp_err_t ota_exit(void)
