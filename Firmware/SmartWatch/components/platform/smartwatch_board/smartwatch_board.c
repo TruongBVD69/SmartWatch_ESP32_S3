@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG = "smartwatch_board";
@@ -23,6 +24,7 @@ static lv_display_t *display;
 static qmi8658_dev_t imu;
 static pcf85063a_dev_t rtc;
 static smartwatch_board_status_t status;
+static SemaphoreHandle_t i2c_mutex;
 static QueueHandle_t button_queue;
 static QueueHandle_t power_event_queue;
 
@@ -92,7 +94,12 @@ static void power_event_task(void *arg)
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(POWER_POLL_MS));
         smartwatch_board_power_status_t current = {0};
-        if (smartwatch_power_driver_get_status(&current) != ESP_OK) {
+        if (!smartwatch_board_i2c_lock(250)) {
+            continue;
+        }
+        esp_err_t err = smartwatch_power_driver_get_status(&current);
+        smartwatch_board_i2c_unlock();
+        if (err != ESP_OK) {
             continue;
         }
         if (current.battery_present != previous.battery_present) {
@@ -267,6 +274,10 @@ esp_err_t smartwatch_board_init(const smartwatch_board_config_t *config)
     }
 
     memset(&status, 0, sizeof(status));
+    i2c_mutex = xSemaphoreCreateMutex();
+    if (i2c_mutex == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
 
     if (config->init_display) {
         ESP_LOGI(TAG, "Initializing display/LVGL");
@@ -402,6 +413,22 @@ i2c_master_bus_handle_t smartwatch_board_get_i2c_bus(void)
     return bsp_i2c_get_handle();
 }
 
+bool smartwatch_board_i2c_lock(uint32_t timeout_ms)
+{
+    if (i2c_mutex == NULL) {
+        return false;
+    }
+    TickType_t ticks = timeout_ms == 0 ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+    return xSemaphoreTake(i2c_mutex, ticks) == pdTRUE;
+}
+
+void smartwatch_board_i2c_unlock(void)
+{
+    if (i2c_mutex != NULL) {
+        xSemaphoreGive(i2c_mutex);
+    }
+}
+
 esp_err_t smartwatch_board_sdcard_mount(void)
 {
     return bsp_sdcard_mount();
@@ -432,7 +459,12 @@ esp_err_t smartwatch_board_power_get_status(smartwatch_board_power_status_t *pow
     if (!status.power_ready) {
         return ESP_ERR_INVALID_STATE;
     }
-    return smartwatch_power_driver_get_status(power_status);
+    if (!smartwatch_board_i2c_lock(250)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = smartwatch_power_driver_get_status(power_status);
+    smartwatch_board_i2c_unlock();
+    return err;
 }
 
 esp_err_t smartwatch_board_power_get_event(smartwatch_board_power_event_t *event, uint32_t timeout_ms)

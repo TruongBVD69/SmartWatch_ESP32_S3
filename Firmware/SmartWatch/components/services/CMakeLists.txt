@@ -9,6 +9,8 @@ idf_component_register(
         "ui_sound.c"
         "ble_service.c"
         "wifi_service.c"
+        "weather_service.c"
     INCLUDE_DIRS "include"
     REQUIRES platform kernel esp_system bt
+    PRIV_REQUIRES esp_http_client
 )

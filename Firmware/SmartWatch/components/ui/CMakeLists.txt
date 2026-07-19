@@ -25,6 +25,10 @@ idf_component_register(
         "squareline/fonts/ui_font_Title.c"
         "squareline/images/ui_img_flash_png.c"
         "squareline/images/ui_img_step_png.c"
+        "squareline/images/ui_img_weather_png.c"
+        "squareline/images/ui_img_weather_cloud_png.c"
+        "squareline/images/ui_img_weather_cloud_fog_png.c"
+        "squareline/images/ui_img_weather_sun_png.c"
         "squareline/images/ui_img_weather_sun_cloud_png.c"
     INCLUDE_DIRS
         "include"

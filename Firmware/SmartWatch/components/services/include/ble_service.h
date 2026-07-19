@@ -1,5 +1,8 @@
 #pragma once
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "esp_err.h"
 #include "service_manager.h"
 
@@ -35,6 +38,7 @@ typedef struct {
 esp_err_t ble_service_send_media_command(uint8_t command);
 ble_state_t ble_service_get_state(void);
 bool ble_service_is_enabled(void);
+esp_err_t ble_service_set_enabled(bool enabled);
 esp_err_t ble_service_set_device_name(const char *name);
 const char *ble_service_get_device_name(void);
 

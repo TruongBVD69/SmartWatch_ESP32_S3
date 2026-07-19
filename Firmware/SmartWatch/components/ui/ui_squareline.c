@@ -437,7 +437,7 @@ void ui_squareline_watchface_set_temperature(float temperature_c)
     const int rounded_temp = (int)((temperature_c >= 0.0f) ? temperature_c + 0.5f
                                                            : temperature_c - 0.5f);
     if (ui_degree_1 != NULL) {
-        lv_label_set_text_fmt(ui_degree_1, "%d\xC2\xB0", rounded_temp);
+        lv_label_set_text_fmt(ui_degree_1, "%d°", rounded_temp);
     }
 }
 

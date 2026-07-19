@@ -18,3 +18,5 @@ set(EXTRA_COMPONENT_DIRS
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(SmartWatch)
+
+spiffs_create_partition_image(assets assets/assets FLASH_IN_PROJECT)

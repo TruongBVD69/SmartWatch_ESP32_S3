@@ -33,10 +33,14 @@ static const char *TAG = "avi player";
 
 #define EVENT_ALL          (EVENT_FPS_TIME_UP | EVENT_START_PLAY | EVENT_STOP_PLAY | EVENT_DEINIT)
 #ifndef AVI_IO_DMA_BUFFER_SIZE
-#define AVI_IO_DMA_BUFFER_SIZE (2048)
+#define AVI_IO_DMA_BUFFER_SIZE (1024)
 #endif
 #define AVI_IO_DMA_BUFFER_MIN_SIZE (512)
 #define AVI_SD_READ_LOG_LIMIT 4
+#define AVI_STREAM_ID_MASK 0xFFFF0000U
+#define AVI_REC_ID _REV(0x72656320)
+#define AVI_JUNK_ID _REV(0x4a554e4b)
+#define AVI_IDX1_ID _REV(0x69647831)
 
 typedef enum {
     PLAY_FILE,
@@ -170,6 +174,28 @@ static size_t avi_file_read_to_buffer(avi_data_t *avi, uint8_t *dst, size_t len)
     return total;
 }
 
+static bool avi_skip_data(avi_data_t *avi, uint32_t size)
+{
+    if (avi->mode == PLAY_MEMORY) {
+        if (size > (avi->memory.size - avi->memory.read_offset)) {
+            ESP_LOGE(TAG, "chunk size %"PRIu32" exceeds available data", size);
+            return false;
+        }
+        avi->memory.read_offset += size;
+        return true;
+    }
+
+    if (avi->mode == PLAY_FILE) {
+        if (fseek(avi->file.avi_file, size, SEEK_CUR) != 0) {
+            ESP_LOGE(TAG, "failed to skip chunk size=%"PRIu32"", size);
+            return false;
+        }
+        return true;
+    }
+
+    return false;
+}
+
 static uint32_t _REV(uint32_t value)
 {
     return (value & 0x000000FFU) << 24 | (value & 0x0000FF00U) << 8 |
@@ -205,6 +231,42 @@ static uint32_t read_frame(avi_data_t *avi, uint8_t *buffer, uint32_t length, ui
         head.size++;    /*!< add a byte if size is odd */
     }
 
+    if (head.FourCC == LIST_ID) {
+        uint32_t list_type = 0;
+        if (avi->mode == PLAY_MEMORY) {
+            if (sizeof(uint32_t) > (avi->memory.size - avi->memory.read_offset)) {
+                ESP_LOGE(TAG, "not enough data for LIST type");
+                return 0;
+            }
+            memcpy(buffer, avi->memory.data + avi->memory.read_offset, sizeof(uint32_t));
+            avi->memory.read_offset += sizeof(uint32_t);
+        } else if (avi->mode == PLAY_FILE) {
+            size_t read_len = fread(buffer, 1, sizeof(uint32_t), avi->file.avi_file);
+            if (read_len != sizeof(uint32_t)) {
+                ESP_LOGE(TAG, "failed to read LIST type (%u/%u)", (unsigned int)read_len,
+                         (unsigned int)sizeof(uint32_t));
+                return 0;
+            }
+        }
+        memcpy(&list_type, buffer, sizeof(list_type));
+        if (list_type != AVI_REC_ID && list_type != MOVI_ID) {
+            if (head.size < sizeof(uint32_t) ||
+                !avi_skip_data(avi, head.size - sizeof(uint32_t))) {
+                return 0;
+            }
+            return head.size;
+        }
+        return sizeof(uint32_t);
+    }
+
+    uint32_t stream_id = head.FourCC & AVI_STREAM_ID_MASK;
+    if (stream_id != DC_ID && stream_id != DB_ID && stream_id != WB_ID) {
+        if (!avi_skip_data(avi, head.size)) {
+            return 0;
+        }
+        return head.size;
+    }
+
     if (avi->mode == PLAY_MEMORY) {
         if (head.size > (avi->memory.size - avi->memory.read_offset) || length < head.size) {
             ESP_LOGE(TAG, "frame size %"PRIu32" exceeds available data", head.size);
@@ -225,6 +287,27 @@ static uint32_t read_frame(avi_data_t *avi, uint8_t *buffer, uint32_t length, ui
     }
 
     return head.size;
+}
+
+static bool is_video_chunk(uint32_t fourcc)
+{
+    uint32_t stream_id = fourcc & AVI_STREAM_ID_MASK;
+    return stream_id == DC_ID || stream_id == DB_ID;
+}
+
+static bool is_audio_chunk(uint32_t fourcc)
+{
+    return (fourcc & AVI_STREAM_ID_MASK) == WB_ID;
+}
+
+static bool is_container_or_padding_chunk(uint32_t fourcc, const uint8_t *buffer, uint32_t size)
+{
+    if (fourcc == LIST_ID && size >= sizeof(uint32_t)) {
+        uint32_t list_type = 0;
+        memcpy(&list_type, buffer, sizeof(list_type));
+        return list_type == AVI_REC_ID || list_type == MOVI_ID;
+    }
+    return fourcc == AVI_JUNK_ID || fourcc == AVI_IDX1_ID;
 }
 
 static esp_err_t avi_player(void)
@@ -303,7 +386,13 @@ static esp_err_t avi_player(void)
                 return ESP_OK;
             }
 
-            if ((Strtype & 0xFFFF0000) == DC_ID) { // Display frame
+            if (is_container_or_padding_chunk(Strtype, s_avi->avi_data.pbuffer, s_avi->avi_data.str_size)) {
+                ESP_LOGD(TAG, "skip container/padding chunk %"PRIx32" size=%"PRIu32"",
+                         Strtype, s_avi->avi_data.str_size);
+                continue;
+            }
+
+            if (is_video_chunk(Strtype)) { // Display frame
                 int64_t fr_end = esp_timer_get_time();
                 if (s_avi->config.video_cb) {
                     frame_data_t data = {
@@ -319,7 +408,7 @@ static esp_err_t avi_player(void)
                 xEventGroupSetBits(s_avi->event_group, EVENT_VIDEO_BUF_READY);
                 ESP_LOGD(TAG, "Draw %"PRIu32"ms", (uint32_t)((esp_timer_get_time() - fr_end) / 1000));
                 break;
-            } else if ((Strtype & 0xFFFF0000) == WB_ID) { // Audio output
+            } else if (is_audio_chunk(Strtype)) { // Audio output
                 if (s_avi->config.audio_cb) {
                     frame_data_t data = {
                         .data = s_avi->avi_data.pbuffer,
@@ -334,9 +423,8 @@ static esp_err_t avi_player(void)
                 }
                 xEventGroupSetBits(s_avi->event_group, EVENT_AUDIO_BUF_READY);
             } else {
-                ESP_LOGE(TAG, "unknown frame %"PRIx32"", Strtype);
-                xEventGroupSetBits(s_avi->event_group, EVENT_STOP_PLAY);
-                return ESP_FAIL;
+                ESP_LOGW(TAG, "skip unknown AVI chunk %"PRIx32" size=%"PRIu32"", Strtype,
+                         s_avi->avi_data.str_size);
             }
         }
         break;

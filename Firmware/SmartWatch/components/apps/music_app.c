@@ -12,6 +12,7 @@
 LV_FONT_DECLARE(ui_font_Title);
 LV_FONT_DECLARE(ui_font_Subtitle);
 LV_FONT_DECLARE(lv_font_montserrat_14);
+LV_FONT_DECLARE(lv_font_montserrat_32);
 
 
 
@@ -181,7 +182,7 @@ static esp_err_t music_init(void)
     lv_obj_add_event_cb(play_btn, btn_click_event_cb, LV_EVENT_CLICKED, (void *)BLE_MEDIA_CMD_PLAY_PAUSE);
     play_label = lv_label_create(play_btn);
     lv_label_set_text(play_label, is_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
-    lv_obj_set_style_text_font(play_label, &ui_font_Title, 0);
+    lv_obj_set_style_text_font(play_label, &lv_font_montserrat_32, 0);
     lv_obj_center(play_label);
 
     // Next Button

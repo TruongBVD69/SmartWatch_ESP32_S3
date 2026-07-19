@@ -123,6 +123,8 @@ esp_err_t smartwatch_board_display_set_backlight(bool enabled);
 qmi8658_dev_t *smartwatch_board_get_imu(void);
 pcf85063a_dev_t *smartwatch_board_get_rtc(void);
 i2c_master_bus_handle_t smartwatch_board_get_i2c_bus(void);
+bool smartwatch_board_i2c_lock(uint32_t timeout_ms);
+void smartwatch_board_i2c_unlock(void);
 
 esp_err_t smartwatch_board_sdcard_mount(void);
 esp_err_t smartwatch_board_sdcard_unmount(void);

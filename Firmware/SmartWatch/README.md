@@ -14,3 +14,16 @@ Applications depend on services and kernel APIs. Only platform code owns board a
 idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
 ```
+
+Fast UART flash on Windows:
+
+```powershell
+.\tools\fast_flash.ps1 -Port COM3
+.\tools\fast_flash.ps1 -Port COM3 -Monitor
+.\tools\fast_flash.ps1 -Port COM3 -Baud 921600
+.\tools\fast_flash.ps1 -Port COM3 -ForceAssets
+```
+
+`fast_flash.ps1` builds first, compares `build/assets.bin` with the last flashed asset hash,
+and uses `app-flash` when assets are unchanged. Use `-ForceAssets` after changing files under
+`assets/assets` or when flashing a new board for the first time.

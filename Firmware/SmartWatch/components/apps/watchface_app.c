@@ -1,6 +1,7 @@
 #include "watchface_app.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "battery_service.h"
@@ -18,6 +19,7 @@
 #include "ui_sound.h"
 #include "storage_manager.h"
 #include "wifi_service.h"
+#include "weather_service.h"
 #include "esp_log.h"
 #include "screens/ui_WatchFace.h"
 
@@ -33,20 +35,15 @@ static const char *TAG = "watchface";
 
 static lv_obj_t *screen;
 
-// Weather status struct
-typedef struct {
-    float temp_c;
-    const char *condition;
-    int humidity;
-    int uv_index;
-} watchface_weather_t;
-
-// Mock weather data - can be updated dynamically later by a weather service
-static watchface_weather_t current_weather = {
-    .temp_c = 28.5f,
-    .condition = "Cloudy",
-    .humidity = 78,
-    .uv_index = 4
+static weather_snapshot_t current_weather = {
+    .temperature_c = 0.0f,
+    .weather_code = -1,
+    .is_day = true,
+    .condition = "Set location",
+    .location = "",
+    .display_name = "",
+    .state = WEATHER_STATE_IDLE,
+    .last_error = ESP_OK,
 };
 
 // Redesigned layouts static pointers
@@ -69,6 +66,10 @@ static lv_obj_t *ble_icon_lbl = NULL;
 
 // Weather layout static pointers
 LV_IMG_DECLARE(ui_img_weather_sun_cloud_png);
+LV_IMG_DECLARE(ui_img_weather_sun_png);
+LV_IMG_DECLARE(ui_img_weather_cloud_png);
+LV_IMG_DECLARE(ui_img_weather_cloud_fog_png);
+LV_IMG_DECLARE(ui_img_weather_png);
 LV_IMG_DECLARE(ui_img_step_png);
 LV_IMG_DECLARE(ui_img_flash_png);
 static lv_obj_t *weather_temp_lbl = NULL;
@@ -87,6 +88,14 @@ static void watchface_draw_style(int style);
 static void refresh_weather(void);
 static void refresh_connectivity(void);
 
+static void format_temperature_text(char *buf, size_t buf_size, float temperature_c)
+{
+    const long temp_tenths = lroundf(temperature_c * 10.0f);
+    const long abs_tenths = temp_tenths < 0 ? -temp_tenths : temp_tenths;
+    snprintf(buf, buf_size, "%s%ld.%01ld°C",
+             temp_tenths < 0 ? "-" : "", abs_tenths / 10, abs_tenths % 10);
+}
+
 static void watchface_subscribe_events(void)
 {
     if (events_subscribed) {
@@ -100,6 +109,7 @@ static void watchface_subscribe_events(void)
     event_bus_subscribe(EVENT_SESSION_STATE, event_handler, NULL);
     event_bus_subscribe(EVENT_WIFI, event_handler, NULL);
     event_bus_subscribe(EVENT_BLE, event_handler, NULL);
+    event_bus_subscribe(EVENT_WEATHER, event_handler, NULL);
     events_subscribed = true;
 }
 
@@ -116,6 +126,7 @@ static void watchface_unsubscribe_events(void)
     event_bus_unsubscribe(EVENT_SESSION_STATE, event_handler);
     event_bus_unsubscribe(EVENT_WIFI, event_handler);
     event_bus_unsubscribe(EVENT_BLE, event_handler);
+    event_bus_unsubscribe(EVENT_WEATHER, event_handler);
     events_subscribed = false;
 }
 
@@ -241,7 +252,6 @@ static void refresh_sensor(const event_sensor_t *sensor)
     if (!ui_manager_lock(100)) return;
 
     if (ui_squareline_available()) {
-        ui_squareline_watchface_set_temperature(sensor->temperature_c);
         ui_squareline_watchface_set_steps(sensor->step_count);
         ui_squareline_watchface_set_acceleration(sensor->accel_mag);
     }
@@ -261,8 +271,9 @@ static void refresh_sensor(const event_sensor_t *sensor)
     }
 
     if (temp_lbl != NULL) {
-        const long temp_tenths = lroundf(sensor->temperature_c * 10.0f);
-        lv_label_set_text_fmt(temp_lbl, "%ld.%01ld°C", temp_tenths / 10, labs(temp_tenths % 10));
+        char temp_text[16];
+        format_temperature_text(temp_text, sizeof(temp_text), sensor->temperature_c);
+        lv_label_set_text(temp_lbl, temp_text);
     }
 
     if (accel_lbl != NULL) {
@@ -355,18 +366,87 @@ static void refresh_session(const event_session_t *session)
     ui_manager_unlock();
 }
 
+static lv_color_t weather_color_for_code(int code)
+{
+    if (code == 0 || code == 1) {
+        return lv_color_hex(0xFFD60A);
+    }
+    if (code == 2 || code == 3) {
+        return lv_color_hex(0x8E8E93);
+    }
+    if (code == 45 || code == 48) {
+        return lv_color_hex(0xB0A7C0);
+    }
+    if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
+        return lv_color_hex(0x0A84FF);
+    }
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
+        return lv_color_hex(0x64D2FF);
+    }
+    if (code >= 95 && code <= 99) {
+        return lv_color_hex(0xFF9F0A);
+    }
+    return lv_color_hex(0x8E8E93);
+}
+
+static const lv_image_dsc_t *weather_icon_for_code(int code)
+{
+    if (code == 0 || code == 1) {
+        return &ui_img_weather_sun_png;
+    }
+    if (code == 2) {
+        return &ui_img_weather_sun_cloud_png;
+    }
+    if (code == 3) {
+        return &ui_img_weather_cloud_png;
+    }
+    if (code == 45 || code == 48) {
+        return &ui_img_weather_cloud_fog_png;
+    }
+    if ((code >= 51 && code <= 67) || (code >= 71 && code <= 77) ||
+        (code >= 80 && code <= 82) || code == 85 || code == 86 ||
+        (code >= 95 && code <= 99)) {
+        return &ui_img_weather_png;
+    }
+    return &ui_img_weather_sun_cloud_png;
+}
+
 static void refresh_weather(void)
 {
     if (!ui_manager_lock(100)) return;
 
+    (void)weather_service_get_snapshot(&current_weather);
+    const bool weather_ready = current_weather.state == WEATHER_STATE_READY;
+    const lv_color_t weather_color = weather_ready
+                                         ? weather_color_for_code(current_weather.weather_code)
+                                         : lv_color_hex(0x6B7280);
+
     if (weather_temp_lbl != NULL) {
-        lv_label_set_text_fmt(weather_temp_lbl, "%.1f°C", current_weather.temp_c);
+        if (weather_ready) {
+            char temp_text[16];
+            format_temperature_text(temp_text, sizeof(temp_text), current_weather.temperature_c);
+            lv_label_set_text(weather_temp_lbl, temp_text);
+        } else {
+            lv_label_set_text(weather_temp_lbl, "--.-°C");
+        }
+    }
+    if (weather_ready && ui_squareline_available()) {
+        ui_squareline_watchface_set_temperature(current_weather.temperature_c);
     }
     if (weather_desc_lbl != NULL) {
         lv_label_set_text(weather_desc_lbl, current_weather.condition);
     }
     if (weather_icon_img != NULL) {
-        lv_image_set_src(weather_icon_img, &ui_img_weather_sun_cloud_png);
+        lv_image_set_src(weather_icon_img, weather_ready
+                                               ? weather_icon_for_code(current_weather.weather_code)
+                                               : &ui_img_weather_sun_cloud_png);
+        lv_obj_set_style_image_recolor(weather_icon_img, weather_color, 0);
+        lv_obj_set_style_image_recolor_opa(weather_icon_img, weather_ready ? LV_OPA_70 : LV_OPA_50, 0);
+        lv_obj_set_style_opa(weather_icon_img, weather_ready ? LV_OPA_COVER : LV_OPA_60, 0);
+    }
+    if (weather_arc != NULL) {
+        lv_obj_set_style_arc_color(weather_arc, weather_color, LV_PART_INDICATOR);
+        lv_arc_set_value(weather_arc, weather_ready ? 100 : 25);
     }
 
     ui_manager_unlock();
@@ -382,6 +462,7 @@ static void event_handler(void *arg, esp_event_base_t base, int32_t id, void *da
     if (id == EVENT_SERVICE_STATE) refresh_services();
     if (id == EVENT_SESSION_STATE) refresh_session(data);
     if (id == EVENT_WIFI || id == EVENT_BLE || id == EVENT_SERVICE_STATE) refresh_connectivity();
+    if (id == EVENT_WEATHER) refresh_weather();
 }
 
 static void launcher_clicked(lv_event_t *event)
@@ -620,7 +701,7 @@ static void watchface_draw_style(int style)
         lv_obj_align(lbl_sens_title, LV_ALIGN_TOP_LEFT, 0, 0);
 
         temp_lbl = lv_label_create(card_sensors);
-        lv_label_set_text(temp_lbl, "--.-C");
+        lv_label_set_text(temp_lbl, "--.-°C");
         lv_obj_set_style_text_font(temp_lbl, &lv_font_montserrat_14, 0);
         lv_obj_set_style_text_color(temp_lbl, ui_theme_text_primary(), 0);
         lv_obj_align(temp_lbl, LV_ALIGN_BOTTOM_LEFT, 0, -16);
@@ -1143,6 +1224,7 @@ static esp_err_t watchface_enter(void *param)
     refresh_session(&session_event);
     refresh_services();
     refresh_connectivity();
+    (void)weather_service_set_active(true);
     refresh_weather();
     esp_err_t err = screen_manager_show(screen);
     if (err == ESP_OK) {
@@ -1153,12 +1235,14 @@ static esp_err_t watchface_enter(void *param)
 
 static esp_err_t watchface_pause(void)
 {
+    (void)weather_service_set_active(false);
     watchface_unsubscribe_events();
     return ESP_OK;
 }
 
 static esp_err_t watchface_exit(void)
 {
+    (void)weather_service_set_active(false);
     watchface_unsubscribe_events();
     return ESP_OK;
 }

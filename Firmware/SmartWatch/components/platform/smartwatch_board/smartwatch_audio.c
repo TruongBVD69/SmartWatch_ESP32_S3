@@ -47,6 +47,10 @@ esp_err_t smartwatch_board_audio_start(const smartwatch_board_audio_config_t *co
 
     esp_codec_dev_sample_info_t format = make_format(config);
     esp_err_t result = ESP_OK;
+    if (!smartwatch_board_i2c_lock(1000)) {
+        xSemaphoreGive(audio_mutex);
+        return ESP_ERR_TIMEOUT;
+    }
     if (enable_speaker) {
         speaker = bsp_audio_codec_speaker_init();
         if (speaker == NULL || esp_codec_dev_open(speaker, &format) != ESP_CODEC_DEV_OK) {
@@ -63,6 +67,7 @@ esp_err_t smartwatch_board_audio_start(const smartwatch_board_audio_config_t *co
         }
         microphone_open = true;
     }
+    smartwatch_board_i2c_unlock();
     xSemaphoreGive(audio_mutex);
     return ESP_OK;
 
@@ -78,6 +83,7 @@ cleanup:
     bsp_audio_deinit();
     speaker = NULL;
     microphone = NULL;
+    smartwatch_board_i2c_unlock();
     xSemaphoreGive(audio_mutex);
     return result;
 }
@@ -90,6 +96,12 @@ esp_err_t smartwatch_board_audio_stop(void)
 
     ESP_RETURN_ON_ERROR(audio_lock(), "smartwatch_audio", "Audio lock failed");
     esp_err_t result = ESP_OK;
+    bool i2c_locked = smartwatch_board_i2c_lock(1000);
+    if (!i2c_locked) {
+        xSemaphoreGive(audio_mutex);
+        esp_log_level_set("i2s_common", old_level);
+        return ESP_ERR_TIMEOUT;
+    }
     if (microphone_open && esp_codec_dev_close(microphone) != ESP_CODEC_DEV_OK) {
         result = ESP_FAIL;
     }
@@ -103,6 +115,7 @@ esp_err_t smartwatch_board_audio_stop(void)
     }
     speaker = NULL;
     microphone = NULL;
+    smartwatch_board_i2c_unlock();
     xSemaphoreGive(audio_mutex);
 
     // Restore I2S logging level
@@ -147,7 +160,12 @@ esp_err_t smartwatch_board_audio_set_volume(float volume_percent)
     ESP_RETURN_ON_ERROR(audio_lock(), "smartwatch_audio", "Audio lock failed");
     esp_err_t result = ESP_ERR_INVALID_STATE;
     if (speaker_open) {
+        if (!smartwatch_board_i2c_lock(250)) {
+            xSemaphoreGive(audio_mutex);
+            return ESP_ERR_TIMEOUT;
+        }
         result = esp_codec_dev_set_out_vol(speaker, volume_percent) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
+        smartwatch_board_i2c_unlock();
     }
     xSemaphoreGive(audio_mutex);
     return result;
@@ -158,7 +176,12 @@ esp_err_t smartwatch_board_audio_set_input_gain(float gain_db)
     ESP_RETURN_ON_ERROR(audio_lock(), "smartwatch_audio", "Audio lock failed");
     esp_err_t result = ESP_ERR_INVALID_STATE;
     if (microphone_open) {
+        if (!smartwatch_board_i2c_lock(250)) {
+            xSemaphoreGive(audio_mutex);
+            return ESP_ERR_TIMEOUT;
+        }
         result = esp_codec_dev_set_in_gain(microphone, gain_db) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
+        smartwatch_board_i2c_unlock();
     }
     xSemaphoreGive(audio_mutex);
     return result;

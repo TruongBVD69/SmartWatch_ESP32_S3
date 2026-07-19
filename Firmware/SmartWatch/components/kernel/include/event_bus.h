@@ -20,6 +20,7 @@ typedef enum {
     EVENT_SESSION_STATE,
     EVENT_BLE,
     EVENT_WIFI,
+    EVENT_WEATHER,
 } event_id_t;
 
 typedef enum {
@@ -89,6 +90,24 @@ typedef struct {
     uint8_t brightness;
     uint32_t idle_ms;
 } event_session_t;
+
+typedef enum {
+    WEATHER_STATE_IDLE = 0,
+    WEATHER_STATE_LOADING,
+    WEATHER_STATE_READY,
+    WEATHER_STATE_ERROR,
+} weather_state_t;
+
+typedef struct {
+    weather_state_t state;
+    esp_err_t last_error;
+    float temperature_c;
+    int weather_code;
+    bool is_day;
+    char condition[32];
+    char location[128];
+    char display_name[128];
+} event_weather_t;
 
 typedef void (*event_bus_handler_t)(void *arg, esp_event_base_t base, int32_t id, void *data);
 

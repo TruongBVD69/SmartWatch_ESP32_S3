@@ -39,6 +39,8 @@ typedef struct {
 
 esp_err_t wifi_service_connect(const char *ssid, const char *password);
 esp_err_t wifi_service_disconnect(void);
+esp_err_t wifi_service_forget_saved_network(void);
+esp_err_t wifi_service_set_enabled(bool enabled);
 esp_err_t wifi_service_scan(wifi_scan_result_t *results, size_t max_results, size_t *count);
 esp_err_t wifi_service_scan_async(void);
 bool wifi_service_is_connected(void);

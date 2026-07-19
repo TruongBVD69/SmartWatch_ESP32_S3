@@ -21,6 +21,8 @@ static const char *TAG = "ble_service";
 
 #define BLE_DEFAULT_DEVICE_NAME "SmartWatch S3"
 #define BLE_NVS_DEVICE_NAME_KEY "ble_name"
+#define BLE_NVS_ENABLED_KEY "ble_enabled"
+#define BLE_DEFAULT_ENABLED 1U
 #define BLE_DEVICE_NAME_MAX_LEN 31
 
 #define GATT_WATCH_SVC_UUID      0xFFF0
@@ -70,6 +72,15 @@ static int hid_report_ref_access(uint16_t conn_handle, uint16_t attr_handle,
                                  struct ble_gatt_access_ctxt *ctxt, void *arg);
 static esp_err_t hid_send_consumer_report(const uint8_t report[2]);
 static void ble_notify_music_command_mirror(uint8_t command);
+static esp_err_t ble_start(void);
+static esp_err_t ble_stop(void);
+
+static bool ble_pref_enabled(void)
+{
+    uint32_t enabled = BLE_DEFAULT_ENABLED;
+    (void)storage_manager_get_u32(BLE_NVS_ENABLED_KEY, &enabled);
+    return enabled != 0U;
+}
 
 static const uint8_t hid_report_map[] = {
     0x05, 0x0C,        // Usage Page (Consumer)
@@ -538,7 +549,25 @@ ble_state_t ble_service_get_state(void)
 
 bool ble_service_is_enabled(void)
 {
-    return ble_initialized && ble_started;
+    return ble_pref_enabled();
+}
+
+esp_err_t ble_service_set_enabled(bool enabled)
+{
+    esp_err_t err = storage_manager_set_u32(BLE_NVS_ENABLED_KEY, enabled ? 1U : 0U);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    if (!ble_initialized) {
+        return ESP_OK;
+    }
+
+    if (!enabled) {
+        return ble_stop();
+    }
+
+    return ble_start();
 }
 
 const char *ble_service_get_device_name(void)
@@ -686,6 +715,7 @@ static esp_err_t ble_init(void)
 
 static esp_err_t ble_start(void)
 {
+    if (!ble_pref_enabled()) return ESP_OK;
     if (ble_started) return ESP_OK;
     
     if (xTaskCreatePinnedToCore(ble_host_task, "ble_host", 4096, NULL, 5, 
@@ -715,6 +745,7 @@ static esp_err_t ble_stop(void)
 
 static esp_err_t ble_health_check(void)
 {
+    if (!ble_pref_enabled()) return ESP_OK;
     return ble_started ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 

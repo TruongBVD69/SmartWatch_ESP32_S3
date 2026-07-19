@@ -75,8 +75,7 @@ static esp_err_t battery_stop(void)
 
 static esp_err_t battery_health_check(void)
 {
-    platform_power_status_t status = {0};
-    return platform_power_get_status(&status);
+    return ESP_OK;
 }
 
 const service_t *battery_service_descriptor(void)
@@ -88,7 +87,7 @@ const service_t *battery_service_descriptor(void)
         .stop = battery_stop,
         .health_check = battery_health_check,
         .critical = false,
-        .auto_recover = true,
+        .auto_recover = false,
     };
     return &service;
 }

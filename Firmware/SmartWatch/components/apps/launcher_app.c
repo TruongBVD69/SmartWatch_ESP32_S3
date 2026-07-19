@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "screen_manager.h"
 #include "service_manager.h"
+#include "steps_app.h"
 #include "session_manager.h"
 #include "ui_manager.h"
 #include "ui_sound.h"
@@ -42,13 +43,14 @@ static volatile bool launcher_open_in_progress;
 
 
 static const launcher_item_t LAUNCHER_ITEMS[] = {
-    {.icon = LV_SYMBOL_IMAGE, .title = "Watch Face", .icon_bg_color = 0x007AFF, .app_id = APP_ID_WATCHFACE, .enabled = true},
+    {.icon = NULL, .title = "Watch Face", .icon_bg_color = 0x007AFF, .app_id = APP_ID_WATCHFACE, .enabled = true},
     {.icon = LV_SYMBOL_SETTINGS, .title = "Settings", .icon_bg_color = 0x5856D6, .app_id = APP_ID_SETTINGS, .enabled = true},
     {.icon = LV_SYMBOL_POWER, .title = "Diagnostics", .icon_bg_color = 0xFF453A, .app_id = APP_ID_DIAGNOSTICS, .enabled = true},
     {.icon = LV_SYMBOL_VIDEO, .title = "Video Player", .icon_bg_color = 0x00C7BE, .app_id = APP_ID_VIDEOPLAYER, .enabled = true},
     {.icon = "AI", .title = "XiaoZhi AI", .icon_bg_color = 0xFF2D55, .app_id = APP_ID_XIAOZHI, .enabled = false},
-    {.icon = LV_SYMBOL_AUDIO, .title = "Music", .icon_bg_color = 0xFF9500, .app_id = APP_ID_MUSIC, .enabled = true},
-    {.icon = LV_SYMBOL_IMAGE, .title = "Camera", .icon_bg_color = 0x34C759, .app_id = APP_ID_CAMERA, .enabled = true},
+    {.icon = LV_SYMBOL_AUDIO, .title = "Music Ctrl", .icon_bg_color = 0xFF9500, .app_id = APP_ID_MUSIC, .enabled = true},
+    {.icon = NULL, .title = "Camera Ctrl", .icon_bg_color = 0x34C759, .app_id = APP_ID_CAMERA, .enabled = true},
+    {.icon = NULL, .title = "Steps", .icon_bg_color = 0x30D158, .app_id = APP_ID_STEPS, .enabled = true},
 };
 
 static void launcher_open_async_cb(void *arg)
@@ -108,13 +110,109 @@ static lv_obj_t *launcher_create_item(lv_obj_t *parent, const launcher_item_t *i
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
 
-    // Icon label inside the button (using Montserrat 32px for large watchOS-like symbols!)
-    lv_obj_t *icon_label = lv_label_create(btn);
-    lv_label_set_text(icon_label, item->icon != NULL ? item->icon : "?");
-    lv_obj_set_style_text_color(icon_label, lv_color_hex(0xFFFFFFFF), 0);
-    lv_obj_set_style_text_font(icon_label, &lv_font_montserrat_32, 0);
-    lv_obj_center(icon_label);
-    lv_obj_remove_flag(icon_label, LV_OBJ_FLAG_CLICKABLE);
+    if (item->app_id == APP_ID_CAMERA) {
+        lv_obj_set_style_pad_all(btn, 0, 0);
+        // Camera body (Rounded rectangle)
+        lv_obj_t *cam_body = lv_obj_create(btn);
+        lv_obj_set_size(cam_body, 36, 24);
+        lv_obj_align(cam_body, LV_ALIGN_CENTER, 0, 3);
+        lv_obj_set_style_bg_color(cam_body, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(cam_body, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(cam_body, 0, 0);
+        lv_obj_set_style_radius(cam_body, 5, 0);
+        lv_obj_set_style_pad_all(cam_body, 0, 0);
+        lv_obj_clear_flag(cam_body, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(cam_body, LV_OBJ_FLAG_CLICKABLE);
+
+        // Camera top hump/shutter
+        lv_obj_t *cam_top = lv_obj_create(btn);
+        lv_obj_set_size(cam_top, 12, 6);
+        lv_obj_align_to(cam_top, cam_body, LV_ALIGN_OUT_TOP_LEFT, 6, 1);
+        lv_obj_set_style_bg_color(cam_top, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(cam_top, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(cam_top, 0, 0);
+        lv_obj_set_style_radius(cam_top, 2, 0);
+        lv_obj_clear_flag(cam_top, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(cam_top, LV_OBJ_FLAG_CLICKABLE);
+
+        // Camera lens (Circles matching background to look like a cutout)
+        lv_obj_t *cam_lens = lv_obj_create(cam_body);
+        lv_obj_set_size(cam_lens, 16, 16);
+        lv_obj_center(cam_lens);
+        lv_obj_set_style_bg_color(cam_lens, lv_color_hex(item->icon_bg_color), 0);
+        lv_obj_set_style_bg_opa(cam_lens, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(cam_lens, 0, 0);
+        lv_obj_set_style_radius(cam_lens, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_pad_all(cam_lens, 0, 0);
+        lv_obj_clear_flag(cam_lens, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(cam_lens, LV_OBJ_FLAG_CLICKABLE);
+
+        // Camera inner sensor dot
+        lv_obj_t *cam_dot = lv_obj_create(cam_lens);
+        lv_obj_set_size(cam_dot, 6, 6);
+        lv_obj_center(cam_dot);
+        lv_obj_set_style_bg_color(cam_dot, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(cam_dot, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(cam_dot, 0, 0);
+        lv_obj_set_style_radius(cam_dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_clear_flag(cam_dot, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(cam_dot, LV_OBJ_FLAG_CLICKABLE);
+    } else if (item->app_id == APP_ID_WATCHFACE) {
+        lv_obj_set_style_pad_all(btn, 0, 0);
+        // Draw custom clock face icon
+        // Outer dial circle
+        lv_obj_t *dial = lv_obj_create(btn);
+        lv_obj_set_size(dial, 28, 28);
+        lv_obj_center(dial);
+        lv_obj_set_style_bg_opa(dial, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_color(dial, lv_color_white(), 0);
+        lv_obj_set_style_border_width(dial, 2, 0);
+        lv_obj_set_style_radius(dial, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_pad_all(dial, 0, 0);
+        lv_obj_clear_flag(dial, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(dial, LV_OBJ_FLAG_CLICKABLE);
+
+        // Center hub dot
+        lv_obj_t *hub = lv_obj_create(btn);
+        lv_obj_set_size(hub, 4, 4);
+        lv_obj_center(hub);
+        lv_obj_set_style_bg_color(hub, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(hub, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(hub, 0, 0);
+        lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, 0);
+        lv_obj_clear_flag(hub, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(hub, LV_OBJ_FLAG_CLICKABLE);
+
+        // Hour hand pointing up (12 o'clock)
+        lv_obj_t *hour_hand = lv_obj_create(btn);
+        lv_obj_set_size(hour_hand, 2, 7);
+        lv_obj_align(hour_hand, LV_ALIGN_CENTER, 0, -3);
+        lv_obj_set_style_bg_color(hour_hand, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(hour_hand, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(hour_hand, 0, 0);
+        lv_obj_set_style_radius(hour_hand, 1, 0);
+        lv_obj_clear_flag(hour_hand, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(hour_hand, LV_OBJ_FLAG_CLICKABLE);
+
+        // Minute hand pointing right (3 o'clock)
+        lv_obj_t *min_hand = lv_obj_create(btn);
+        lv_obj_set_size(min_hand, 9, 2);
+        lv_obj_align(min_hand, LV_ALIGN_CENTER, 4, 0);
+        lv_obj_set_style_bg_color(min_hand, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(min_hand, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(min_hand, 0, 0);
+        lv_obj_set_style_radius(min_hand, 1, 0);
+        lv_obj_clear_flag(min_hand, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(min_hand, LV_OBJ_FLAG_CLICKABLE);
+    } else {
+        // Icon label inside the button (using Montserrat 32px for large watchOS-like symbols!)
+        lv_obj_t *icon_label = lv_label_create(btn);
+        lv_label_set_text(icon_label, item->icon != NULL ? item->icon : "?");
+        lv_obj_set_style_text_color(icon_label, lv_color_hex(0xFFFFFFFF), 0);
+        lv_obj_set_style_text_font(icon_label, &lv_font_montserrat_32, 0);
+        lv_obj_center(icon_label);
+        lv_obj_remove_flag(icon_label, LV_OBJ_FLAG_CLICKABLE);
+    }
 
     // Title label under the button
     lv_obj_t *title = lv_label_create(wrapper);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include <stdbool.h>
 
 typedef struct {
     float accel_x;
@@ -13,3 +14,4 @@ typedef struct {
 } platform_imu_sample_t;
 
 esp_err_t platform_imu_read(platform_imu_sample_t *sample);
+esp_err_t platform_imu_set_enabled(bool enabled);

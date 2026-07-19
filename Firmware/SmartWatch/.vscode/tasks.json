@@ -1,0 +1,40 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "SmartWatch: Fast Flash",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/tools/fast_flash.ps1",
+        "-Port",
+        "${config:idf.portWin}",
+        "-Baud",
+        "2000000"
+      ],
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "SmartWatch: Fast Flash + Monitor",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/tools/fast_flash.ps1",
+        "-Port",
+        "${config:idf.portWin}",
+        "-Baud",
+        "2000000",
+        "-Monitor"
+      ],
+      "group": "build",
+      "problemMatcher": []
+    }
+  ]
+}

@@ -24,7 +24,8 @@ enum {
 #define SESSION_DEFAULT_IDLE_TIMEOUT_MS      15000
 #define SESSION_DEFAULT_DIM_TIMEOUT_MS       30000
 #define SESSION_DEFAULT_SLEEP_TIMEOUT_MS     45000
-#define SESSION_DEFAULT_DEEP_SLEEP_TIMEOUT_MS 180000
+#define SESSION_MIN_DEEP_SLEEP_TIMEOUT_MS    1800000
+#define SESSION_DEFAULT_DEEP_SLEEP_TIMEOUT_MS 3600000
 #define SESSION_DEFAULT_ACTIVE_BRIGHTNESS    100
 #define SESSION_DEFAULT_DIM_BRIGHTNESS       15
 #define SESSION_DEEP_SLEEP_RETRY_MS          5000
@@ -125,6 +126,14 @@ static void session_config_load(void)
     }
     if (storage_manager_get_u32(SESSION_KEY_DIM_BRIGHTNESS, &value) == ESP_OK) {
         loaded.dim_brightness = (uint8_t)value;
+    }
+
+    if (loaded.deep_sleep_timeout_ms < SESSION_MIN_DEEP_SLEEP_TIMEOUT_MS) {
+        loaded.deep_sleep_timeout_ms = SESSION_DEFAULT_DEEP_SLEEP_TIMEOUT_MS;
+        (void)storage_manager_set_u32(SESSION_KEY_DEEP_SLEEP_TIMEOUT_MS,
+                                      loaded.deep_sleep_timeout_ms);
+        ESP_LOGI(TAG, "Migrated hibernate timeout to %lu ms",
+                 (unsigned long)loaded.deep_sleep_timeout_ms);
     }
 
     if (session_config_is_valid(&loaded)) {
@@ -308,10 +317,10 @@ void session_manager_note_activity(session_reason_t reason)
 
 static void session_enter_deep_sleep(void)
 {
-    ESP_LOGI(TAG, "Deep sleep threshold reached at %lu ms inactivity",
+    ESP_LOGI(TAG, "Hibernate threshold reached at %lu ms inactivity",
              (unsigned long)session.idle_ms);
     vTaskDelay(pdMS_TO_TICKS(50));
-    ESP_LOGI(TAG, "Entering deep sleep now");
+    ESP_LOGI(TAG, "Entering hibernate now");
     esp_err_t err = platform_power_enter_deep_sleep(0);
     deep_sleep_retry_after_us = esp_timer_get_time() + (SESSION_DEEP_SLEEP_RETRY_MS * 1000LL);
     ESP_LOGE(TAG, "Deep sleep failed: %s", esp_err_to_name(err));
@@ -349,7 +358,7 @@ static void session_task(void *arg)
             static int64_t last_skip_log_us;
             const int64_t now_us = esp_timer_get_time();
             if (now_us - last_skip_log_us >= 10000000LL) {
-                ESP_LOGI(TAG, "Deep sleep skipped: external power present");
+                ESP_LOGI(TAG, "Hibernate skipped: external power present");
                 last_skip_log_us = now_us;
             }
         }

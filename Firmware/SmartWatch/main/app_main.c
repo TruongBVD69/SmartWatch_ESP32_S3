@@ -8,6 +8,7 @@
 #include "freertos/task.h"
 #include "kernel.h"
 #include "platform.h"
+#include "platform_power.h"
 #include "services.h"
 #include "ui_manager.h"
 
@@ -26,14 +27,22 @@ void app_main(void)
 
     esp_log_level_set("co5300_spi", ESP_LOG_NONE);
     esp_err_t err = platform_init();
+    const platform_wakeup_cause_t wakeup = platform_power_get_wakeup_cause();
+    const bool fast_resume = wakeup.from_sleep;
     if (err == ESP_OK) err = kernel_init();
-    if (err == ESP_OK) err = services_init();
     if (err == ESP_OK) err = ui_init();
-    if (err == ESP_OK) err = ui_manager_show_boot_screen(BOOT_TEXT, 600);
-    if (err == ESP_OK) ui_sound_play_boot();
-    if (err == ESP_OK) vTaskDelay(pdMS_TO_TICKS(900));
+    if (err == ESP_OK && !fast_resume) err = ui_manager_show_boot_screen(BOOT_TEXT, 600);
+    if (err == ESP_OK && !fast_resume) {
+        ui_sound_play_boot();
+        vTaskDelay(pdMS_TO_TICKS(900));
+    }
     if (err == ESP_OK) err = apps_init();
     if (err == ESP_OK) err = app_manager_start(APP_ID_WATCHFACE);
+    if (err == ESP_OK) err = services_register_all();
+    if (err == ESP_OK) err = services_start_background();
+    if (err == ESP_OK && fast_resume) {
+        ESP_LOGI(TAG, "Fast resume from sleep wake cause=%d", wakeup.reason);
+    }
     if (task_wdt_removed) {
         esp_err_t wdt_err = esp_task_wdt_add(NULL);
         if (wdt_err != ESP_OK) {

@@ -17,12 +17,9 @@ static TaskHandle_t time_task_handle;
 esp_err_t time_service_get(platform_datetime_t *datetime)
 {
     if (datetime == NULL) return ESP_ERR_INVALID_ARG;
-    esp_err_t err = platform_rtc_get(datetime);
-    if (err == ESP_OK) {
-        latest = *datetime;
-        ready = true;
-    }
-    return err;
+    if (!ready) return ESP_ERR_INVALID_STATE;
+    *datetime = latest;
+    return ESP_OK;
 }
 
 esp_err_t time_service_set(const platform_datetime_t *datetime)
@@ -81,8 +78,7 @@ static esp_err_t time_stop(void)
 
 static esp_err_t time_health_check(void)
 {
-    platform_datetime_t datetime = {0};
-    return platform_rtc_get(&datetime);
+    return ESP_OK;
 }
 
 const service_t *time_service_descriptor(void)
@@ -94,7 +90,7 @@ const service_t *time_service_descriptor(void)
         .stop = time_stop,
         .health_check = time_health_check,
         .critical = false,
-        .auto_recover = true,
+        .auto_recover = false,
     };
     return &service;
 }

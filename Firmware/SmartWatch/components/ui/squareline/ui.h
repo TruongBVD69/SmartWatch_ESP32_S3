@@ -35,6 +35,10 @@ extern lv_obj_t * ui____initial_actions0;
 // IMAGES AND IMAGE SETS
 LV_IMG_DECLARE(ui_img_flash_png);    // assets/flash.png
 LV_IMG_DECLARE(ui_img_step_png);    // assets/step.png
+LV_IMG_DECLARE(ui_img_weather_png);    // assets/weather.png
+LV_IMG_DECLARE(ui_img_weather_cloud_png);    // assets/weather_cloud.png
+LV_IMG_DECLARE(ui_img_weather_cloud_fog_png);    // assets/weather_cloud_fog.png
+LV_IMG_DECLARE(ui_img_weather_sun_png);    // assets/weather_sun.png
 LV_IMG_DECLARE(ui_img_weather_sun_cloud_png);    // assets/weather_sun_cloud.png
 
 // FONTS
