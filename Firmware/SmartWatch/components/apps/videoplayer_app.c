@@ -15,9 +15,11 @@
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "freertos/stream_buffer.h"
 #include "lvgl.h"
 #include "screen_manager.h"
+#include "session_manager.h"
 #include "ui_manager.h"
 #include "ui_sound.h"
 #include "audio_service.h"
@@ -38,13 +40,20 @@
 #define VIDEO_PROGRESS_UPDATE_MS 250
 #define VIDEO_DECODE_ERROR_LOG_LIMIT 5
 #define VIDEO_MEDIA_CORE 1
-#define VIDEO_MEDIA_PRIORITY 5
+#define VIDEO_MEDIA_PRIORITY 7
+#define VIDEO_DECODE_CORE 1
+#define VIDEO_DECODE_PRIORITY 5
+#define VIDEO_DECODE_TASK_STACK_SIZE 4096
+#define VIDEO_FRAME_QUEUE_DEPTH 3
 #define VIDEO_SCAN_CORE 1
 #define VIDEO_SCAN_PRIORITY 3
 #define VIDEO_AUDIO_CORE 0
-#define VIDEO_AUDIO_PRIORITY 6
-#define VIDEO_AUDIO_BUFFER_SIZE (8 * 1024)
-#define VIDEO_AUDIO_CHUNK_SIZE 512
+#define VIDEO_AUDIO_PRIORITY 4
+#define VIDEO_AUDIO_BUFFER_SIZE (48 * 1024)
+#define VIDEO_AUDIO_CHUNK_SIZE 1024
+#define VIDEO_AUDIO_PREBUFFER_BYTES 12288
+#define VIDEO_AUDIO_LOW_WATER_BYTES 2048
+#define VIDEO_AUDIO_SEND_TIMEOUT_MS 12
 #define VIDEO_AUDIO_MIN_INTERNAL_FREE (10 * 1024)
 #define VIDEO_AUDIO_MIN_LARGEST_INTERNAL (3 * 1024)
 #define VIDEO_FRAME_PERIOD_US 33333
@@ -76,6 +85,21 @@ static lv_color_t *canvas_buf[2] = {NULL};
 static int current_buf_idx = 0;
 static jpeg_dec_handle_t jpeg_handle = NULL;
 static bool jpeg_decoder_memory_logged = false;
+
+typedef struct {
+    uint8_t *data;
+    size_t data_capacity;
+    size_t data_bytes;
+    uint32_t frame_no;
+    video_frame_info_t info;
+} video_frame_slot_t;
+
+static video_frame_slot_t video_frame_slots[VIDEO_FRAME_QUEUE_DEPTH];
+static QueueHandle_t video_frame_free_queue = NULL;
+static QueueHandle_t video_frame_ready_queue = NULL;
+static TaskHandle_t video_decode_task_handle = NULL;
+static volatile bool video_decode_running = false;
+static bool video_frame_queues_use_caps = false;
 
 static char video_files[MAX_VIDEO_FILES][512];
 static int video_file_count = 0;
@@ -112,8 +136,10 @@ static uint32_t last_progress_update_ms = 0;
 static StreamBufferHandle_t audio_stream = NULL;
 static TaskHandle_t audio_stream_task_handle = NULL;
 static volatile bool audio_stream_running = false;
+static volatile bool audio_stream_stopping = false;
 static bool audio_stream_uses_caps = false;
 static volatile bool video_audio_enabled = false;
+static volatile bool video_audio_payload_started = false;
 static volatile uint32_t audio_drop_count = 0;
 static int64_t video_start_us = 0;
 static int64_t pause_started_us = 0;
@@ -121,6 +147,10 @@ static int64_t video_last_perf_report_us = 0;
 
 static const char *TAG = "videoplayer_app";
 static uint32_t video_decode_error_logs = 0;
+
+static esp_err_t init_jpeg_decoder(void);
+static void deinit_jpeg_decoder(void);
+static void update_playback_progress(uint32_t now_ms);
 
 static void video_log_memory(const char *stage)
 {
@@ -166,15 +196,19 @@ static void video_perf_maybe_report(void)
         return;
     }
     video_last_perf_report_us = now_us;
+    size_t audio_used = audio_stream ? xStreamBufferBytesAvailable(audio_stream) : 0;
+    size_t audio_free = audio_stream ? xStreamBufferSpacesAvailable(audio_stream) : 0;
     ESP_LOGI(TAG,
              "Video perf: in=%"PRIu32" decoded=%"PRIu32" displayed=%"PRIu32" dropped=%"PRIu32
-             " audio_drop=%"PRIu32" audio=%d dma=%u largest_dma=%u",
+             " audio_drop=%"PRIu32" audio=%d audio_buf=%u/%u dma=%u largest_dma=%u",
              current_frame,
              decoded_frame_count,
              displayed_frame_count,
              dropped_frame_count,
              audio_drop_count,
              video_audio_enabled ? 1 : 0,
+             (unsigned int)audio_used,
+             (unsigned int)(audio_used + audio_free),
              (unsigned int)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
 }
@@ -183,6 +217,7 @@ static void video_audio_task(void *arg)
 {
     (void)arg;
     uint8_t chunk[VIDEO_AUDIO_CHUNK_SIZE];
+    bool primed = false;
 
     while (audio_stream_running) {
         if (is_paused && loop_playback) {
@@ -190,11 +225,19 @@ static void video_audio_task(void *arg)
             continue;
         }
 
+        if (!primed && audio_stream &&
+            xStreamBufferBytesAvailable(audio_stream) < VIDEO_AUDIO_PREBUFFER_BYTES) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        primed = true;
+
         size_t read_len = 0;
         if (audio_stream) {
             read_len = xStreamBufferReceive(audio_stream, chunk, sizeof(chunk), pdMS_TO_TICKS(20));
         }
         if (read_len == 0) {
+            primed = false;
             continue;
         }
 
@@ -211,29 +254,44 @@ static void video_audio_task(void *arg)
 
 static void video_audio_stream_stop(void)
 {
+    if (audio_stream_stopping) {
+        return;
+    }
+    audio_stream_stopping = true;
+
     audio_stream_running = false;
     TaskHandle_t task = audio_stream_task_handle;
+    StreamBufferHandle_t stream = audio_stream;
+    bool use_caps = audio_stream_uses_caps;
+    audio_stream = NULL;
+    audio_stream_uses_caps = false;
+
     if (task) {
         for (int i = 0; i < 50 && audio_stream_task_handle != NULL; i++) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
-    }
-    if (audio_stream) {
-        if (audio_stream_uses_caps) {
-            vStreamBufferDeleteWithCaps(audio_stream);
-        } else {
-            vStreamBufferDelete(audio_stream);
+        if (audio_stream_task_handle != NULL && task != xTaskGetCurrentTaskHandle()) {
+            vTaskDelete(task);
+            audio_stream_task_handle = NULL;
         }
-        audio_stream = NULL;
-        audio_stream_uses_caps = false;
+    }
+
+    if (stream) {
+        if (use_caps) {
+            vStreamBufferDeleteWithCaps(stream);
+        } else {
+            vStreamBufferDelete(stream);
+        }
     }
     video_audio_enabled = false;
+    audio_stream_stopping = false;
 }
 
 static esp_err_t video_audio_stream_start(void)
 {
     video_audio_stream_stop();
     audio_drop_count = 0;
+    video_audio_payload_started = false;
 
     audio_stream = xStreamBufferCreateWithCaps(VIDEO_AUDIO_BUFFER_SIZE, VIDEO_AUDIO_CHUNK_SIZE,
                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -269,22 +327,8 @@ static void video_audio_stream_write(const uint8_t *data, size_t len)
         return;
     }
 
-    uint8_t discard[256];
-    size_t space = xStreamBufferSpacesAvailable(audio_stream);
-    while (space < len && xStreamBufferBytesAvailable(audio_stream) > 0) {
-        size_t need = len - space;
-        if (need > sizeof(discard)) {
-            need = sizeof(discard);
-        }
-        size_t dropped = xStreamBufferReceive(audio_stream, discard, need, 0);
-        if (dropped == 0) {
-            break;
-        }
-        audio_drop_count += (uint32_t)dropped;
-        space = xStreamBufferSpacesAvailable(audio_stream);
-    }
-
-    size_t sent = xStreamBufferSend(audio_stream, data, len, 0);
+    size_t sent = xStreamBufferSend(audio_stream, data, len,
+                                    pdMS_TO_TICKS(VIDEO_AUDIO_SEND_TIMEOUT_MS));
     if (sent < len) {
         audio_drop_count += (uint32_t)(len - sent);
     }
@@ -343,6 +387,224 @@ static void delete_play_task(void)
     }
 #endif
     vTaskDelete(NULL);
+}
+
+static void video_frame_pipeline_stop(void)
+{
+    video_decode_running = false;
+    if (video_decode_task_handle != NULL) {
+        for (int i = 0; i < 50 && video_decode_task_handle != NULL; i++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+
+    if (video_frame_ready_queue != NULL) {
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        if (video_frame_queues_use_caps) {
+            vQueueDeleteWithCaps(video_frame_ready_queue);
+        } else
+#endif
+        {
+            vQueueDelete(video_frame_ready_queue);
+        }
+        video_frame_ready_queue = NULL;
+    }
+    if (video_frame_free_queue != NULL) {
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        if (video_frame_queues_use_caps) {
+            vQueueDeleteWithCaps(video_frame_free_queue);
+        } else
+#endif
+        {
+            vQueueDelete(video_frame_free_queue);
+        }
+        video_frame_free_queue = NULL;
+    }
+    video_frame_queues_use_caps = false;
+
+    for (size_t i = 0; i < VIDEO_FRAME_QUEUE_DEPTH; ++i) {
+        free(video_frame_slots[i].data);
+        video_frame_slots[i].data = NULL;
+        video_frame_slots[i].data_capacity = 0;
+        video_frame_slots[i].data_bytes = 0;
+        video_frame_slots[i].frame_no = 0;
+    }
+}
+
+static void video_decode_task(void *arg)
+{
+    (void)arg;
+    video_frame_slot_t *slot = NULL;
+
+    while (video_decode_running) {
+        if (is_paused && loop_playback) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+
+        if (xQueueReceive(video_frame_ready_queue, &slot, pdMS_TO_TICKS(20)) != pdTRUE) {
+            continue;
+        }
+        if (slot == NULL) {
+            continue;
+        }
+
+        const uint32_t frame_no = slot->frame_no;
+
+        if (slot->info.frame_format != FORMAT_MJEPG) {
+            log_decode_error("Unsupported video stream; AVI must use MJPEG");
+            goto release_slot;
+        }
+
+        const int64_t now_us = esp_timer_get_time();
+        if (video_start_us > 0) {
+            const uint32_t frame_period_us = video_source_frame_period_us();
+            if (displayed_frame_count == 0) {
+                video_start_us = now_us - ((int64_t)(frame_no - 1U) * frame_period_us);
+            }
+            const int64_t expected_us = video_start_us + ((int64_t)(frame_no - 1U) * frame_period_us);
+            const int64_t max_late_us = (int64_t)video_display_frame_period_us() * VIDEO_MAX_LATE_FRAMES;
+            if (displayed_frame_count > 0 && now_us > expected_us + max_late_us) {
+                video_start_us = now_us - ((int64_t)(frame_no - 1U) * frame_period_us);
+                dropped_frame_count++;
+                goto release_slot;
+            }
+        }
+
+        int next_buf_idx = (current_buf_idx + 1) % 2;
+
+        if (init_jpeg_decoder() != ESP_OK) {
+            log_decode_error("JPEG decoder init failed");
+            goto release_slot;
+        }
+
+        jpeg_dec_io_t io = {
+            .inbuf = slot->data,
+            .inbuf_len = slot->data_bytes,
+            .outbuf = (uint8_t *)canvas_buf[next_buf_idx],
+        };
+
+        jpeg_dec_header_info_t header_info;
+        jpeg_error_t err = jpeg_dec_parse_header(jpeg_handle, &io, &header_info);
+        if (err != JPEG_ERR_OK) {
+            log_decode_error("JPEG header parse failed; AVI video must be MJPEG/JPEG frames");
+            deinit_jpeg_decoder();
+            goto release_slot;
+        }
+
+        int outbuf_len = 0;
+        err = jpeg_dec_get_outbuf_len(jpeg_handle, &outbuf_len);
+        if (err != JPEG_ERR_OK) {
+            log_decode_error("JPEG output size query failed");
+            deinit_jpeg_decoder();
+            goto release_slot;
+        }
+
+        if (outbuf_len > DISP_WIDTH * DISP_HEIGHT * 2) {
+            if (video_decode_error_logs < VIDEO_DECODE_ERROR_LOG_LIMIT) {
+                ESP_LOGE(TAG, "Video frame too large: %ux%u out=%d max=%u",
+                         (unsigned int)header_info.width,
+                         (unsigned int)header_info.height,
+                         outbuf_len,
+                         (unsigned int)(DISP_WIDTH * DISP_HEIGHT * 2));
+                video_decode_error_logs++;
+            }
+            deinit_jpeg_decoder();
+            goto release_slot;
+        }
+
+        err = jpeg_dec_process(jpeg_handle, &io);
+        if (err != JPEG_ERR_OK) {
+            log_decode_error("JPEG decode failed");
+            deinit_jpeg_decoder();
+            goto release_slot;
+        }
+        deinit_jpeg_decoder();
+        decoded_frame_count++;
+
+        if (ui_manager_lock(100)) {
+            if (canvas != NULL) {
+                lv_canvas_set_buffer(canvas, canvas_buf[next_buf_idx], DISP_WIDTH, DISP_HEIGHT, LV_COLOR_FORMAT_RGB565);
+                current_buf_idx = next_buf_idx;
+                rendered_frame_count++;
+                displayed_frame_count++;
+                lv_obj_invalidate(canvas);
+            }
+
+            update_playback_progress(xTaskGetTickCount() * portTICK_PERIOD_MS);
+            ui_manager_unlock();
+        }
+
+release_slot:
+        slot->data_bytes = 0;
+        (void)xQueueSend(video_frame_free_queue, &slot, 0);
+    }
+
+    video_decode_task_handle = NULL;
+    vTaskDelete(NULL);
+}
+
+static esp_err_t video_frame_pipeline_start(void)
+{
+    video_frame_pipeline_stop();
+
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    video_frame_free_queue = xQueueCreateWithCaps(VIDEO_FRAME_QUEUE_DEPTH, sizeof(video_frame_slot_t *),
+                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    video_frame_ready_queue = xQueueCreateWithCaps(VIDEO_FRAME_QUEUE_DEPTH, sizeof(video_frame_slot_t *),
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    video_frame_queues_use_caps = video_frame_free_queue != NULL && video_frame_ready_queue != NULL;
+    if (video_frame_free_queue == NULL || video_frame_ready_queue == NULL) {
+        if (video_frame_free_queue != NULL) {
+            vQueueDeleteWithCaps(video_frame_free_queue);
+            video_frame_free_queue = NULL;
+        }
+        if (video_frame_ready_queue != NULL) {
+            vQueueDeleteWithCaps(video_frame_ready_queue);
+            video_frame_ready_queue = NULL;
+        }
+        video_frame_queues_use_caps = false;
+    }
+#endif
+    if (video_frame_free_queue == NULL) {
+        video_frame_free_queue = xQueueCreate(VIDEO_FRAME_QUEUE_DEPTH, sizeof(video_frame_slot_t *));
+    }
+    if (video_frame_ready_queue == NULL) {
+        video_frame_ready_queue = xQueueCreate(VIDEO_FRAME_QUEUE_DEPTH, sizeof(video_frame_slot_t *));
+    }
+    if (video_frame_free_queue == NULL || video_frame_ready_queue == NULL) {
+        video_frame_pipeline_stop();
+        return ESP_ERR_NO_MEM;
+    }
+
+    for (size_t i = 0; i < VIDEO_FRAME_QUEUE_DEPTH; ++i) {
+        video_frame_slots[i].data = heap_caps_aligned_alloc(16, AVI_PLAYER_BUFFER_SIZE,
+                                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (video_frame_slots[i].data == NULL) {
+            video_frame_pipeline_stop();
+            return ESP_ERR_NO_MEM;
+        }
+        video_frame_slots[i].data_capacity = AVI_PLAYER_BUFFER_SIZE;
+        video_frame_slot_t *slot = &video_frame_slots[i];
+        if (xQueueSend(video_frame_free_queue, &slot, 0) != pdTRUE) {
+            video_frame_pipeline_stop();
+            return ESP_FAIL;
+        }
+    }
+
+    video_decode_running = true;
+    BaseType_t ok = xTaskCreatePinnedToCore(video_decode_task, "video_decode",
+                                            VIDEO_DECODE_TASK_STACK_SIZE, NULL,
+                                            VIDEO_DECODE_PRIORITY,
+                                            &video_decode_task_handle,
+                                            VIDEO_DECODE_CORE);
+    if (ok != pdPASS) {
+        video_decode_running = false;
+        video_frame_pipeline_stop();
+        return ESP_ERR_NO_MEM;
+    }
+
+    return ESP_OK;
 }
 
 static bool get_avi_duration_info(const char *path, uint32_t *total_frames, uint32_t *fps)
@@ -521,19 +783,9 @@ static void video_cb(frame_data_t *data, void *arg)
     if (!data || !data->data || data->data_bytes == 0 || !loop_playback || videoplayer_exiting)
         return;
 
-    while (is_paused && loop_playback) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-
     if (skip_frames > 0) {
         skip_frames--;
         current_frame++;
-        
-        // Update progress UI during skipping/seeking
-        if (ui_manager_lock(10)) {
-            update_playback_progress(xTaskGetTickCount() * portTICK_PERIOD_MS);
-            ui_manager_unlock();
-        }
         return;
     }
 
@@ -545,88 +797,45 @@ static void video_cb(frame_data_t *data, void *arg)
         return;
     }
 
+    if (data->data_bytes > AVI_PLAYER_BUFFER_SIZE) {
+        log_decode_error("Video frame exceeds AVI buffer");
+        dropped_frame_count++;
+        return;
+    }
+
     if (video_render_stride > 1 && (current_frame % video_render_stride) != 0) {
         dropped_frame_count++;
         return;
     }
 
-    const int64_t now_us = esp_timer_get_time();
-    if (video_start_us > 0) {
-        const uint32_t frame_period_us = video_source_frame_period_us();
-        if (displayed_frame_count == 0) {
-            video_start_us = now_us - ((int64_t)(current_frame - 1U) * frame_period_us);
-        }
-        const int64_t expected_us = video_start_us + ((int64_t)(current_frame - 1U) * frame_period_us);
-        const int64_t max_late_us = (int64_t)video_display_frame_period_us() * VIDEO_MAX_LATE_FRAMES;
-        if (displayed_frame_count > 0 && now_us > expected_us + max_late_us) {
-            video_start_us = now_us - ((int64_t)(current_frame - 1U) * frame_period_us);
+    if (video_audio_enabled && video_audio_payload_started && audio_stream && displayed_frame_count > 0) {
+        size_t audio_used = xStreamBufferBytesAvailable(audio_stream);
+        if (audio_used < VIDEO_AUDIO_LOW_WATER_BYTES) {
             dropped_frame_count++;
             return;
         }
     }
 
-    int next_buf_idx = (current_buf_idx + 1) % 2;
-
-    if (init_jpeg_decoder() != ESP_OK) {
-        log_decode_error("JPEG decoder init failed");
+    if (video_frame_free_queue == NULL || video_frame_ready_queue == NULL) {
+        dropped_frame_count++;
         return;
     }
 
-    jpeg_dec_io_t io = {
-        .inbuf = data->data,
-        .inbuf_len = data->data_bytes,
-        .outbuf = (uint8_t *)canvas_buf[next_buf_idx],
-    };
-
-    jpeg_dec_header_info_t header_info;
-    jpeg_error_t err = jpeg_dec_parse_header(jpeg_handle, &io, &header_info);
-    if (err != JPEG_ERR_OK) {
-        log_decode_error("JPEG header parse failed; AVI video must be MJPEG/JPEG frames");
-        deinit_jpeg_decoder();
+    video_frame_slot_t *slot = NULL;
+    if (xQueueReceive(video_frame_free_queue, &slot, 0) != pdTRUE || slot == NULL) {
+        dropped_frame_count++;
         return;
     }
 
-    int outbuf_len = 0;
-    err = jpeg_dec_get_outbuf_len(jpeg_handle, &outbuf_len);
-    if (err != JPEG_ERR_OK) {
-        log_decode_error("JPEG output size query failed");
-        deinit_jpeg_decoder();
-        return;
-    }
+    memcpy(slot->data, data->data, data->data_bytes);
+    slot->data_bytes = data->data_bytes;
+    slot->frame_no = current_frame;
+    slot->info = data->video_info;
 
-    if (outbuf_len > DISP_WIDTH * DISP_HEIGHT * 2) {
-        if (video_decode_error_logs < VIDEO_DECODE_ERROR_LOG_LIMIT) {
-            ESP_LOGE(TAG, "Video frame too large: %ux%u out=%d max=%u",
-                     (unsigned int)header_info.width,
-                     (unsigned int)header_info.height,
-                     outbuf_len,
-                     (unsigned int)(DISP_WIDTH * DISP_HEIGHT * 2));
-            video_decode_error_logs++;
-        }
-        deinit_jpeg_decoder();
-        return;
-    }
-
-    err = jpeg_dec_process(jpeg_handle, &io);
-    if (err != JPEG_ERR_OK) {
-        log_decode_error("JPEG decode failed");
-        deinit_jpeg_decoder();
-        return;
-    }
-    deinit_jpeg_decoder();
-    decoded_frame_count++;
-
-    if (ui_manager_lock(100)) {
-        if (canvas != NULL) {
-            lv_canvas_set_buffer(canvas, canvas_buf[next_buf_idx], DISP_WIDTH, DISP_HEIGHT, LV_COLOR_FORMAT_RGB565);
-            current_buf_idx = next_buf_idx;
-            rendered_frame_count++;
-            displayed_frame_count++;
-            lv_obj_invalidate(canvas);
-        }
-        
-        update_playback_progress(xTaskGetTickCount() * portTICK_PERIOD_MS);
-        ui_manager_unlock();
+    if (xQueueSend(video_frame_ready_queue, &slot, 0) != pdTRUE) {
+        slot->data_bytes = 0;
+        (void)xQueueSend(video_frame_free_queue, &slot, 0);
+        dropped_frame_count++;
     }
 }
 
@@ -635,15 +844,8 @@ static void audio_cb(frame_data_t *data, void *arg)
     if (!data || !data->data || data->data_bytes == 0 || !loop_playback || videoplayer_exiting)
         return;
 
-    while (is_paused && loop_playback) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-
-    if (skip_frames > 0) {
-        return;
-    }
-
     if (data->type == FRAME_TYPE_AUDIO) {
+        video_audio_payload_started = true;
         video_audio_stream_write(data->data, data->data_bytes);
     }
 }
@@ -703,12 +905,19 @@ static void avi_end_cb(void *arg)
     is_playing = false;
 }
 
+static void videoplayer_request_stop(bool exiting)
+{
+    videoplayer_exiting = exiting;
+    loop_playback = false;
+    is_paused = false;
+    pause_started_us = 0;
+    restart_requested = false;
+}
+
 bool videoplayer_app_handle_back(void)
 {
     if (loop_playback) {
-        loop_playback = false;
-        is_paused = false;
-        pause_started_us = 0;
+        videoplayer_request_stop(false);
         return true;
     }
     return false;
@@ -731,11 +940,7 @@ static void back_async_cb(void *arg)
 static void list_back_click_cb(lv_event_t *e)
 {
     (void)e;
-    videoplayer_exiting = true;
-    loop_playback = false;
-    is_paused = false;
-    pause_started_us = 0;
-    restart_requested = false;
+    videoplayer_request_stop(true);
     if (lv_async_call(back_async_cb, NULL) != LV_RESULT_OK) {
         ESP_LOGW(TAG, "Failed to schedule video back navigation");
     }
@@ -755,12 +960,23 @@ static void rewind_click_cb(lv_event_t *e)
 static void play_pause_click_cb(lv_event_t *e)
 {
     const int64_t now_us = esp_timer_get_time();
+    esp_err_t err = ESP_OK;
 
     if (!is_paused) {
+        err = avi_player_pause();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Pause request failed: %s", esp_err_to_name(err));
+            return;
+        }
         pause_started_us = now_us;
         is_paused = true;
         ESP_LOGI(TAG, "Video paused at frame=%"PRIu32, current_frame);
     } else {
+        err = avi_player_resume();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Resume request failed: %s", esp_err_to_name(err));
+            return;
+        }
         int64_t paused_us = 0;
         if (pause_started_us > 0 && now_us > pause_started_us) {
             paused_us = now_us - pause_started_us;
@@ -788,7 +1004,7 @@ static void play_pause_click_cb(lv_event_t *e)
 
 static void forward_click_cb(lv_event_t *e)
 {
-    skip_frames += 60;
+    skip_frames += (int)(video_fps > 0 ? video_fps : VIDEO_TARGET_FPS);
 }
 
 static void vol_down_click_cb(lv_event_t *e)
@@ -847,6 +1063,7 @@ static void avi_play_task(void *arg)
         dropped_frame_count = 0;
         decoded_frame_count = 0;
         audio_drop_count = 0;
+        video_audio_payload_started = false;
         video_start_us = esp_timer_get_time();
         video_last_perf_report_us = video_start_us;
         last_progress_update_ms = 0;
@@ -854,6 +1071,15 @@ static void avi_play_task(void *arg)
         if (play_pause_btn_label && ui_manager_lock(1000)) {
             lv_label_set_text(play_pause_btn_label, LV_SYMBOL_PAUSE);
             ui_manager_unlock();
+        }
+
+        esp_err_t pipe_err = video_frame_pipeline_start();
+        if (pipe_err != ESP_OK) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "Video pipeline failed: %s", esp_err_to_name(pipe_err));
+            ESP_LOGE(TAG, "%s", msg);
+            set_playback_message(msg);
+            break;
         }
 
         avi_player_config_t cfg = {
@@ -903,7 +1129,13 @@ static void avi_play_task(void *arg)
         }
         video_log_memory("after_avi_start");
 
+        uint32_t last_keepalive_ms = 0;
         while (is_playing && loop_playback && !restart_requested) {
+            uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+            if (now_ms - last_keepalive_ms >= 1000U) {
+                session_manager_note_activity(SESSION_REASON_POWER_EVENT);
+                last_keepalive_ms = now_ms;
+            }
             vTaskDelay(pdMS_TO_TICKS(30));
         }
 
@@ -911,6 +1143,7 @@ static void avi_play_task(void *arg)
             avi_player_play_stop();
         }
         avi_player_deinit();
+        video_frame_pipeline_stop();
         deinit_jpeg_decoder();
         ESP_LOGI(TAG,
                  "Video final: in=%"PRIu32" decoded=%"PRIu32" displayed=%"PRIu32" dropped=%"PRIu32
@@ -942,6 +1175,7 @@ static void avi_play_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(100)); // short delay before restart
     } while (restart_requested && loop_playback);
 
+    video_frame_pipeline_stop();
     free_canvas_buffers();
     is_playing = false;
     loop_playback = false;
@@ -1431,11 +1665,13 @@ static esp_err_t videoplayer_enter(void *param)
 static esp_err_t videoplayer_exit(void)
 {
     videoplayer_active = false;
-    videoplayer_exiting = true;
-    loop_playback = false;
-    is_paused = false;
-    pause_started_us = 0;
-    restart_requested = false;
+    videoplayer_request_stop(true);
+    for (int i = 0; i < 100 && play_task_handle != NULL; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (play_task_handle != NULL) {
+        ESP_LOGW(TAG, "Video task did not exit before app leave");
+    }
     return ESP_OK;
 }
 

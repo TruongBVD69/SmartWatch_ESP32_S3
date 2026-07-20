@@ -37,9 +37,9 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(900));
     }
     if (err == ESP_OK) err = apps_init();
-    if (err == ESP_OK) err = app_manager_start(APP_ID_WATCHFACE);
     if (err == ESP_OK) err = services_register_all();
     if (err == ESP_OK) err = services_start_background();
+    if (err == ESP_OK) err = app_manager_start(APP_ID_WATCHFACE);
     if (err == ESP_OK && fast_resume) {
         ESP_LOGI(TAG, "Fast resume from sleep wake cause=%d", wakeup.reason);
     }

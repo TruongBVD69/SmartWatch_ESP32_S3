@@ -82,6 +82,8 @@ typedef struct {
     avi_player_config_t config;
     avi_data_t avi_data;
     bool task_uses_caps;
+    bool paused;
+    uint32_t fps_time_us;
 } avi_player_handle_t;
 
 static avi_player_handle_t *s_avi = NULL;
@@ -353,9 +355,10 @@ static esp_err_t avi_player(void)
             return ESP_FAIL;
         }
 
-        uint32_t fps_time = 1000 * 1000 / s_avi->avi_data.AVI_file.vids_fps;
+        s_avi->fps_time_us = 1000 * 1000 / s_avi->avi_data.AVI_file.vids_fps;
         ESP_LOGD(TAG, "vids_fps=%d", s_avi->avi_data.AVI_file.vids_fps);
-        esp_timer_start_periodic(s_avi->timer_handle, fps_time);
+        s_avi->paused = false;
+        esp_timer_start_periodic(s_avi->timer_handle, s_avi->fps_time_us);
 
         if (s_avi->avi_data.mode == PLAY_MEMORY) {
             s_avi->avi_data.memory.read_offset = s_avi->avi_data.AVI_file.movi_start;
@@ -470,6 +473,9 @@ static void avi_player_task(void *args)
         }
 
         if (uxBits & EVENT_FPS_TIME_UP) {
+            if (s_avi->paused) {
+                continue;
+            }
             esp_err_t ret = avi_player();
             if (ret != ESP_OK) {
                 ESP_LOGI(TAG, "AVI Perse failed");
@@ -574,7 +580,39 @@ esp_err_t avi_player_play_stop(void)
 {
     ESP_RETURN_ON_FALSE(s_avi->avi_data.state == AVI_PARSER_HEADER || s_avi->avi_data.state == AVI_PARSER_DATA,
                         ESP_ERR_INVALID_STATE, TAG, "AVI player not playing");
+    s_avi->paused = false;
     xEventGroupSetBits(s_avi->event_group, EVENT_STOP_PLAY);
+    return ESP_OK;
+}
+
+esp_err_t avi_player_pause(void)
+{
+    ESP_RETURN_ON_FALSE(s_avi != NULL, ESP_ERR_INVALID_STATE, TAG, "AVI player not initialized");
+    ESP_RETURN_ON_FALSE(s_avi->avi_data.state == AVI_PARSER_HEADER || s_avi->avi_data.state == AVI_PARSER_DATA,
+                        ESP_ERR_INVALID_STATE, TAG, "AVI player not playing");
+    if (s_avi->paused) {
+        return ESP_OK;
+    }
+    s_avi->paused = true;
+    esp_timer_stop(s_avi->timer_handle);
+    return ESP_OK;
+}
+
+esp_err_t avi_player_resume(void)
+{
+    ESP_RETURN_ON_FALSE(s_avi != NULL, ESP_ERR_INVALID_STATE, TAG, "AVI player not initialized");
+    ESP_RETURN_ON_FALSE(s_avi->avi_data.state == AVI_PARSER_HEADER || s_avi->avi_data.state == AVI_PARSER_DATA,
+                        ESP_ERR_INVALID_STATE, TAG, "AVI player not playing");
+    if (!s_avi->paused) {
+        return ESP_OK;
+    }
+    s_avi->paused = false;
+    if (s_avi->fps_time_us == 0 && s_avi->avi_data.AVI_file.vids_fps > 0) {
+        s_avi->fps_time_us = 1000 * 1000 / s_avi->avi_data.AVI_file.vids_fps;
+    }
+    if (s_avi->fps_time_us > 0) {
+        esp_timer_start_periodic(s_avi->timer_handle, s_avi->fps_time_us);
+    }
     return ESP_OK;
 }
 

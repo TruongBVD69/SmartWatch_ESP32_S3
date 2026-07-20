@@ -286,7 +286,7 @@ esp_err_t smartwatch_board_init(const smartwatch_board_config_t *config)
         lvgl_cfg.task_priority = 6;
         lvgl_cfg.task_stack = 12288;
         lvgl_cfg.task_affinity = SMARTWATCH_CORE_WORKER;
-        lvgl_cfg.task_max_sleep_ms = 5;
+        lvgl_cfg.task_max_sleep_ms = 2;
 
         const bsp_display_cfg_t display_cfg = {
             .lvgl_port_cfg = lvgl_cfg,

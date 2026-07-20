@@ -18,7 +18,7 @@ static TaskHandle_t services_start_task_handle;
 static void services_start_task(void *arg)
 {
     (void)arg;
-    (void)service_manager_start_all();
+    (void)service_manager_start_supervisors();
     audio_service_apply_saved_preferences();
     services_start_task_handle = NULL;
     vTaskDelete(NULL);

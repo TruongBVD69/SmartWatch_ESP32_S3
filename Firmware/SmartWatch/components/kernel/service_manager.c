@@ -258,6 +258,21 @@ esp_err_t service_manager_start_all(void)
     return critical_err;
 }
 
+esp_err_t service_manager_start_supervisors(void)
+{
+    if (health_task_handle == NULL &&
+        xTaskCreatePinnedToCore(health_task, "svc_health", 3072, NULL, 2, &health_task_handle,
+                                SMARTWATCH_CORE_SYSTEM) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (recovery_task_handle == NULL &&
+        xTaskCreatePinnedToCore(recovery_task, "svc_recover", 3584, NULL, 3,
+                                &recovery_task_handle, SMARTWATCH_CORE_SYSTEM) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
 esp_err_t service_manager_start(const char *name)
 {
     if (name == NULL) return ESP_ERR_INVALID_ARG;

@@ -161,6 +161,24 @@ esp_err_t avi_player_get_audio_buffer(void **buffer, size_t *buffer_size, audio_
 esp_err_t avi_player_play_stop(void);
 
 /**
+ * @brief Pause AVI player
+ *
+ * @return
+ *      - ESP_OK: Pause AVI player successfully
+ *      - ESP_ERR_INVALID_STATE: AVI player not playing
+ */
+esp_err_t avi_player_pause(void);
+
+/**
+ * @brief Resume AVI player after pause
+ *
+ * @return
+ *      - ESP_OK: Resume AVI player successfully
+ *      - ESP_ERR_INVALID_STATE: AVI player not paused
+ */
+esp_err_t avi_player_resume(void);
+
+/**
  * @brief Initialize the AVI player
  *
  * @param[in] config Configuration of AVI player
