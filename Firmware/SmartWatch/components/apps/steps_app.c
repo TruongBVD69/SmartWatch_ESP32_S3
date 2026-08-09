@@ -255,15 +255,7 @@ static esp_err_t steps_init(void)
     lv_label_set_text(toggle_label, "Turn Off");
     lv_obj_center(toggle_label);
 
-    lv_obj_t *back_btn = lv_button_create(screen);
-    lv_obj_set_size(back_btn, 154, 44);
-    lv_obj_align(back_btn, LV_ALIGN_BOTTOM_RIGHT, -34, -18);
-    lv_obj_set_style_radius(back_btn, 8, 0);
-    lv_obj_set_style_bg_color(back_btn, lv_color_hex(0x2C2C2E), 0);
-    lv_obj_add_event_cb(back_btn, steps_back_click, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *back_label = lv_label_create(back_btn);
-    lv_label_set_text(back_label, LV_SYMBOL_LEFT " Back");
-    lv_obj_center(back_label);
+    (void)ui_manager_create_back_button(screen, steps_back_click, NULL);
 
     calibration_popup = lv_obj_create(screen);
     lv_obj_set_size(calibration_popup, 300, 112);
@@ -323,11 +315,6 @@ static esp_err_t steps_exit(void)
     return ESP_OK;
 }
 
-static esp_err_t steps_resume(void)
-{
-    return steps_enter(NULL);
-}
-
 const app_t *steps_app_descriptor(void)
 {
     static const app_t app = {
@@ -336,8 +323,6 @@ const app_t *steps_app_descriptor(void)
         .init = steps_init,
         .enter = steps_enter,
         .exit = steps_exit,
-        .pause = steps_exit,
-        .resume = steps_resume,
     };
     return &app;
 }

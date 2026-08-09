@@ -19,4 +19,17 @@ set(EXTRA_COMPONENT_DIRS
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(SmartWatch)
 
+# LVGL's built-in TLSF pool is otherwise emitted as a fixed .bss array in
+# scarce internal DRAM.  Keep the deterministic LVGL allocator, but back its
+# pool with PSRAM so widgets and their changing label text cannot exhaust the
+# 64 KiB internal pool while several application screens are cached.
+idf_component_get_property(lvgl_lib lvgl__lvgl COMPONENT_LIB)
+target_include_directories(${lvgl_lib} PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/components/ui/include"
+)
+target_compile_definitions(${lvgl_lib} PRIVATE
+    "LV_MEM_POOL_INCLUDE=\"lvgl_psram.h\""
+    "LV_MEM_POOL_ALLOC=smartwatch_lvgl_psram_alloc"
+)
+
 spiffs_create_partition_image(assets assets/assets FLASH_IN_PROJECT)

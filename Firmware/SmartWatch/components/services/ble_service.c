@@ -399,6 +399,10 @@ static int gatt_svr_chr_access(uint16_t conn_handle, uint16_t attr_handle,
 
 static void ble_advertise(void)
 {
+    if (!ble_started || !ble_pref_enabled()) {
+        return;
+    }
+
     struct ble_gap_adv_params adv_params;
     struct ble_hs_adv_fields fields;
     int rc;
@@ -541,6 +545,9 @@ esp_err_t ble_service_send_media_command(uint8_t command)
 
 ble_state_t ble_service_get_state(void)
 {
+    if (!ble_pref_enabled()) {
+        return BLE_STATE_DISCONNECTED;
+    }
     if (ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         return BLE_STATE_CONNECTED;
     }
@@ -559,15 +566,27 @@ esp_err_t ble_service_set_enabled(bool enabled)
         return err;
     }
 
-    if (!ble_initialized) {
+    if (!ble_initialized || !ble_started) {
         return ESP_OK;
     }
 
     if (!enabled) {
-        return ble_stop();
+        (void)ble_gap_adv_stop();
+        if (ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+            int rc = ble_gap_terminate(ble_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            if (rc != 0 && rc != BLE_HS_EALREADY) {
+                ESP_LOGW(TAG, "BLE disconnect request failed; rc=%d", rc);
+                return ESP_FAIL;
+            }
+        }
+        return ESP_OK;
     }
 
-    return ble_start();
+    if (ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        (void)ble_gap_adv_stop();
+        ble_advertise();
+    }
+    return ESP_OK;
 }
 
 const char *ble_service_get_device_name(void)
@@ -731,15 +750,16 @@ static esp_err_t ble_stop(void)
 {
     if (!ble_started) return ESP_OK;
 
+    ble_started = false;
     int rc = nimble_port_stop();
     if (rc == 0) {
         nimble_port_deinit();
         ble_host_task_handle = NULL;
-        ble_started = false;
         ble_initialized = false;
         ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         return ESP_OK;
     }
+    ble_started = true;
     return ESP_FAIL;
 }
 

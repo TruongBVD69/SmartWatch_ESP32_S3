@@ -1,0 +1,23 @@
+menu "SmartWatch media synchronization"
+
+config SMARTWATCH_MEDIA_SERVER_URL
+    string "Media server base URL"
+    default "https://www.truongbvd-embedded.io.vn"
+    help
+        HTTPS origin that serves /api/media/manifest/ and /api/media/download/.
+
+config SMARTWATCH_MEDIA_API_KEY
+    string "Media server API key"
+    default ""
+    help
+        Value sent in the X-API-Key header. Keep this out of public commits.
+
+config SMARTWATCH_MEDIA_DEVICE
+    string "Media device identifier"
+    default "esp32-s3-touch-amoled-2-06"
+
+config SMARTWATCH_MEDIA_CHANNEL
+    string "Media release channel"
+    default "stable"
+
+endmenu

@@ -54,9 +54,7 @@ static diagnostics_runtime_t runtime_state;
 
 static void diagnostics_task(void *arg);
 static esp_err_t diagnostics_enter(void *param);
-static esp_err_t diagnostics_pause(void);
 static esp_err_t diagnostics_exit(void);
-static esp_err_t diagnostics_resume(void);
 static void diagnostics_refresh(lv_event_t *event);
 static void diagnostics_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data);
 static void diagnostics_touch_event(lv_event_t *event);
@@ -259,23 +257,6 @@ static void diagnostics_run_audio(lv_event_t *event)
                             SMARTWATCH_CORE_WORKER);
 }
 
-static size_t append_history(char *buffer, size_t used, size_t capacity)
-{
-    used = append_line(buffer, used, capacity, "History:");
-    const size_t depth = app_manager_history_depth();
-    if (depth == 0) {
-        return append_line(buffer, used, capacity, " empty\n");
-    }
-
-    used = append_line(buffer, used, capacity, "\n");
-    for (size_t i = 0; i < depth; ++i) {
-        const app_t *app = app_manager_history_peek(i);
-        used = append_line(buffer, used, capacity, "  %u. %s\n",
-                           (unsigned)(i + 1), app != NULL ? app->name : "?");
-    }
-    return used;
-}
-
 static void diagnostics_refresh(lv_event_t *event)
 {
     (void)event;
@@ -350,12 +331,10 @@ static void diagnostics_task(void *arg)
     used = append_line(text, used, sizeof(text),
                        "=== SYSTEM INFO ===\n"
                        "App: %s\n"
-                       "Back Stack: %s (%u)\n"
+                       "Navigation: Direct\n"
                        "Assets: %s (%s)\n"
                        "SD Mounted: %s (%s)\n\n",
                        app_manager_current() != NULL ? app_manager_current()->name : "-",
-                       app_manager_can_go_back() ? "Available" : "Empty",
-                       (unsigned)app_manager_history_depth(),
                        storage->assets_ready ? "Ready" : "Missing",
                        storage->assets_ready ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE,
                        storage_service_sd_is_mounted() ? "Yes" : "No",
@@ -523,18 +502,7 @@ static esp_err_t diagnostics_init(void)
     lv_obj_center(refresh_label);
 
     // Back button
-    lv_obj_t *back_button = lv_button_create(screen);
-    lv_obj_set_size(back_button, 108, 42);
-    lv_obj_align(back_button, LV_ALIGN_BOTTOM_RIGHT, -24, -28);
-    lv_obj_set_style_radius(back_button, 21, 0);
-    lv_obj_set_style_bg_color(back_button, lv_color_hex(0xFF453A), 0); // Apple Red
-    lv_obj_set_style_bg_opa(back_button, LV_OPA_COVER, 0);
-    lv_obj_add_event_cb(back_button, diagnostics_back, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *back_label = lv_label_create(back_button);
-    lv_label_set_text(back_label, LV_SYMBOL_LEFT " Back");
-    lv_obj_set_style_text_color(back_label, lv_color_hex(0xFFFFFFFF), 0);
-    lv_obj_set_style_text_font(back_label, &lv_font_montserrat_14, 0);
-    lv_obj_center(back_label);
+    (void)ui_manager_create_back_button(screen, diagnostics_back, NULL);
 
     ui_manager_unlock();
     event_bus_subscribe(EVENT_UI_ACTION, diagnostics_event_handler, NULL);
@@ -558,21 +526,10 @@ static esp_err_t diagnostics_enter(void *param)
     return ESP_OK;
 }
 
-static esp_err_t diagnostics_pause(void)
-{
-    diagnostics_reset_run();
-    return ESP_OK;
-}
-
 static esp_err_t diagnostics_exit(void)
 {
     diagnostics_reset_run();
     return ESP_OK;
-}
-
-static esp_err_t diagnostics_resume(void)
-{
-    return diagnostics_enter(NULL);
 }
 
 const app_t *diagnostics_app_descriptor(void)
@@ -581,9 +538,7 @@ const app_t *diagnostics_app_descriptor(void)
         .id = APP_ID_DIAGNOSTICS, .name = "Diagnostics",
         .init = diagnostics_init,
         .enter = diagnostics_enter,
-        .pause = diagnostics_pause,
         .exit = diagnostics_exit,
-        .resume = diagnostics_resume,
     };
     return &app;
 }

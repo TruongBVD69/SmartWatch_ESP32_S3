@@ -606,13 +606,18 @@ esp_err_t avi_player_resume(void)
     if (!s_avi->paused) {
         return ESP_OK;
     }
-    s_avi->paused = false;
     if (s_avi->fps_time_us == 0 && s_avi->avi_data.AVI_file.vids_fps > 0) {
         s_avi->fps_time_us = 1000 * 1000 / s_avi->avi_data.AVI_file.vids_fps;
     }
     if (s_avi->fps_time_us > 0) {
-        esp_timer_start_periodic(s_avi->timer_handle, s_avi->fps_time_us);
+        esp_err_t err = esp_timer_start_periodic(s_avi->timer_handle, s_avi->fps_time_us);
+        if (err != ESP_OK) {
+            return err;
+        }
     }
+    s_avi->paused = false;
+    /* Do not wait one complete frame period after the user presses Play. */
+    xEventGroupSetBits(s_avi->event_group, EVENT_FPS_TIME_UP);
     return ESP_OK;
 }
 

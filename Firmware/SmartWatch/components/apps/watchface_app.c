@@ -1233,13 +1233,6 @@ static esp_err_t watchface_enter(void *param)
     return err;
 }
 
-static esp_err_t watchface_pause(void)
-{
-    (void)weather_service_set_active(false);
-    watchface_unsubscribe_events();
-    return ESP_OK;
-}
-
 static esp_err_t watchface_exit(void)
 {
     (void)weather_service_set_active(false);
@@ -1251,7 +1244,7 @@ const app_t *watchface_app_descriptor(void)
 {
     static const app_t app = {
         .id = APP_ID_WATCHFACE, .name = "WatchFace", .init = watchface_init,
-        .enter = watchface_enter, .exit = watchface_exit, .pause = watchface_pause,
+        .enter = watchface_enter, .exit = watchface_exit,
     };
     return &app;
 }

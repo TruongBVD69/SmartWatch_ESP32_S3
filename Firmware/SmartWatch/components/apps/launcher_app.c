@@ -48,7 +48,8 @@ static const launcher_item_t LAUNCHER_ITEMS[] = {
     {.icon = LV_SYMBOL_POWER, .title = "Diagnostics", .icon_bg_color = 0xFF453A, .app_id = APP_ID_DIAGNOSTICS, .enabled = true},
     {.icon = LV_SYMBOL_VIDEO, .title = "Video Player", .icon_bg_color = 0x00C7BE, .app_id = APP_ID_VIDEOPLAYER, .enabled = true},
     {.icon = "AI", .title = "XiaoZhi AI", .icon_bg_color = 0xFF2D55, .app_id = APP_ID_XIAOZHI, .enabled = false},
-    {.icon = LV_SYMBOL_AUDIO, .title = "Music Ctrl", .icon_bg_color = 0xFF9500, .app_id = APP_ID_MUSIC, .enabled = true},
+    {.icon = LV_SYMBOL_AUDIO, .title = "Music", .icon_bg_color = 0xFF2D55, .app_id = APP_ID_MUSIC, .enabled = true},
+    {.icon = NULL, .title = "Recorder", .icon_bg_color = 0xFF375F, .app_id = APP_ID_RECORDER, .enabled = true},
     {.icon = NULL, .title = "Camera Ctrl", .icon_bg_color = 0x34C759, .app_id = APP_ID_CAMERA, .enabled = true},
     {.icon = NULL, .title = "Steps", .icon_bg_color = 0x30D158, .app_id = APP_ID_STEPS, .enabled = true},
 };
@@ -157,6 +158,30 @@ static lv_obj_t *launcher_create_item(lv_obj_t *parent, const launcher_item_t *i
         lv_obj_set_style_radius(cam_dot, LV_RADIUS_CIRCLE, 0);
         lv_obj_clear_flag(cam_dot, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_remove_flag(cam_dot, LV_OBJ_FLAG_CLICKABLE);
+    } else if (item->app_id == APP_ID_RECORDER) {
+        lv_obj_set_style_pad_all(btn, 0, 0);
+
+        lv_obj_t *record_ring = lv_obj_create(btn);
+        lv_obj_set_size(record_ring, 34, 34);
+        lv_obj_center(record_ring);
+        lv_obj_set_style_bg_opa(record_ring, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_color(record_ring, lv_color_white(), 0);
+        lv_obj_set_style_border_width(record_ring, 3, 0);
+        lv_obj_set_style_radius(record_ring, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_pad_all(record_ring, 0, 0);
+        lv_obj_clear_flag(record_ring, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(record_ring, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t *record_dot = lv_obj_create(btn);
+        lv_obj_set_size(record_dot, 18, 18);
+        lv_obj_center(record_dot);
+        lv_obj_set_style_bg_color(record_dot, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(record_dot, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(record_dot, 0, 0);
+        lv_obj_set_style_radius(record_dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_pad_all(record_dot, 0, 0);
+        lv_obj_clear_flag(record_dot, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(record_dot, LV_OBJ_FLAG_CLICKABLE);
     } else if (item->app_id == APP_ID_WATCHFACE) {
         lv_obj_set_style_pad_all(btn, 0, 0);
         // Draw custom clock face icon

@@ -10,7 +10,11 @@ idf_component_register(
         "ble_service.c"
         "wifi_service.c"
         "weather_service.c"
+        "media_sync_service.c"
     INCLUDE_DIRS "include"
     REQUIRES platform kernel esp_system bt
-    PRIV_REQUIRES esp_http_client
+    PRIV_REQUIRES esp_http_client esp_netif mbedtls
+    EMBED_TXTFILES
+        "certs/media_ca_bundle.pem"
+        "certs/media_server_leaf.test.pem"
 )

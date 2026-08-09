@@ -7,6 +7,7 @@ idf_component_register(
         "diagnostics_app.c"
         "videoplayer_app.c"
         "music_app.c"
+        "recorder_app.c"
         "ota_app.c"
         "camera_app.c"
         "steps_app.c"

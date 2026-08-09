@@ -307,16 +307,7 @@ static esp_err_t ota_init(void)
     lv_obj_center(update_lbl);
 
     // Action button: Back
-    back_btn = lv_button_create(screen);
-    lv_obj_set_size(back_btn, 160, 52);
-    lv_obj_align(back_btn, LV_ALIGN_BOTTOM_RIGHT, -32, -36);
-    lv_obj_set_style_radius(back_btn, 26, 0);
-    lv_obj_set_style_bg_color(back_btn, lv_color_hex(0xFF453A), 0); // Apple Red
-    lv_obj_add_event_cb(back_btn, back_click_event_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *back_lbl = lv_label_create(back_btn);
-    lv_label_set_text(back_lbl, "Back");
-    lv_obj_set_style_text_color(back_lbl, lv_color_hex(0xFFFFFFFF), 0);
-    lv_obj_center(back_lbl);
+    back_btn = ui_manager_create_back_button(screen, back_click_event_cb, NULL);
 
     ui_manager_unlock();
     return ESP_OK;
@@ -343,8 +334,6 @@ const app_t *ota_app_descriptor(void)
         .init = ota_init,
         .enter = ota_enter,
         .exit = ota_exit,
-        .pause = NULL,
-        .resume = NULL,
     };
     return &app;
 }

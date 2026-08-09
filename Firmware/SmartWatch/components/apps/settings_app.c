@@ -9,6 +9,7 @@
 #include "app_manager.h"
 #include "battery_service.h"
 #include "esp_app_desc.h"
+#include "esp_attr.h"
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -229,17 +230,17 @@ static const char *const weather_vn_fallback_provinces[] = {
     "An Giang",
 };
 
-static char weather_province_codes[SETTINGS_WEATHER_MAX_PROVINCES][3];
-static char weather_province_names[SETTINGS_WEATHER_MAX_PROVINCES][SETTINGS_WEATHER_PROVINCE_LEN];
-static uint32_t weather_province_values[SETTINGS_WEATHER_MAX_PROVINCES];
+EXT_RAM_BSS_ATTR static char weather_province_codes[SETTINGS_WEATHER_MAX_PROVINCES][3];
+EXT_RAM_BSS_ATTR static char weather_province_names[SETTINGS_WEATHER_MAX_PROVINCES][SETTINGS_WEATHER_PROVINCE_LEN];
+EXT_RAM_BSS_ATTR static uint32_t weather_province_values[SETTINGS_WEATHER_MAX_PROVINCES];
 static size_t weather_province_count;
 static bool weather_provinces_loaded;
-static char weather_province_options[SETTINGS_WEATHER_PROVINCE_OPTIONS_LEN];
+EXT_RAM_BSS_ATTR static char weather_province_options[SETTINGS_WEATHER_PROVINCE_OPTIONS_LEN];
 
-static char weather_ward_names[SETTINGS_WEATHER_MAX_WARDS][SETTINGS_WEATHER_WARD_LEN];
-static uint32_t weather_ward_values[SETTINGS_WEATHER_MAX_WARDS];
+EXT_RAM_BSS_ATTR static char weather_ward_names[SETTINGS_WEATHER_MAX_WARDS][SETTINGS_WEATHER_WARD_LEN];
+EXT_RAM_BSS_ATTR static uint32_t weather_ward_values[SETTINGS_WEATHER_MAX_WARDS];
 static size_t weather_ward_count;
-static char weather_ward_options[SETTINGS_WEATHER_WARD_OPTIONS_LEN];
+EXT_RAM_BSS_ATTR static char weather_ward_options[SETTINGS_WEATHER_WARD_OPTIONS_LEN];
 static char weather_selected_province[SETTINGS_WEATHER_PROVINCE_LEN];
 static char weather_selected_ward[SETTINGS_WEATHER_WARD_LEN];
 
@@ -302,7 +303,7 @@ static void settings_update_back_button(void)
     if (back_label == NULL) {
         return;
     }
-    lv_label_set_text(back_label, "< Back");
+    lv_label_set_text(back_label, LV_SYMBOL_LEFT);
 }
 
 static void settings_apply_screen_style(void)
@@ -315,22 +316,6 @@ static void settings_apply_screen_style(void)
     lv_obj_set_style_text_font(title_label, &ui_font_Title, 0);
     lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(title_label, LV_ALIGN_TOP_MID, 0, 18);
-}
-
-static void settings_style_back_button(void)
-{
-    lv_obj_set_size(back_button, 72, 34);
-    lv_obj_align(back_button, LV_ALIGN_TOP_LEFT, SETTINGS_SIDE_PADDING + 22, 14);
-    lv_obj_remove_flag(back_button, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_radius(back_button, 17, 0);
-    lv_obj_set_style_bg_color(back_button, lv_color_hex(0x1C1C1E), 0);
-    lv_obj_set_style_bg_opa(back_button, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(back_button, 0, 0);
-    lv_obj_set_style_shadow_width(back_button, 0, 0);
-
-    lv_obj_set_style_text_color(back_label, lv_color_hex(0xFFFFFFFF), 0);
-    lv_obj_set_style_text_font(back_label, &ui_font_Subtitle, 0);
-    lv_obj_center(back_label);
 }
 
 static void settings_style_container(void)
@@ -358,12 +343,11 @@ static void settings_create_header(void)
         title_label = lv_label_create(screen);
     }
 
-    back_button = lv_button_create(screen);
-    back_label = lv_label_create(back_button);
+    back_button = ui_manager_create_back_button(screen, NULL, NULL);
+    back_label = lv_obj_get_child(back_button, 0);
     settings_container = lv_obj_create(screen);
 
     settings_apply_screen_style();
-    settings_style_back_button();
     settings_style_container();
 }
 
@@ -2350,11 +2334,9 @@ static void ble_toggle_event_cb(lv_event_t *e)
     ui_sound_try_play_tap();
     if (state) {
         ble_service_set_enabled(true);
-        service_manager_start("ble");
         settings_show_osd("Bluetooth Enabled");
     } else {
         ble_service_set_enabled(false);
-        service_manager_stop("ble");
         settings_show_osd("Bluetooth Disabled");
     }
     settings_show_bluetooth();
@@ -2800,25 +2782,12 @@ static esp_err_t settings_enter(void *param)
     return screen_manager_show(screen);
 }
 
-static esp_err_t settings_pause(void)
+static esp_err_t settings_exit(void)
 {
     settings_active = false;
     settings_unsubscribe_wifi_events();
     settings_unsubscribe_weather_events();
     return ESP_OK;
-}
-
-static esp_err_t settings_resume(void)
-{
-    if (!ui_manager_lock(500)) {
-        return ESP_ERR_TIMEOUT;
-    }
-    settings_active = true;
-    settings_subscribe_wifi_events();
-    settings_subscribe_weather_events();
-    settings_show_main();
-    ui_manager_unlock();
-    return screen_manager_show(screen);
 }
 
 const app_t *settings_app_descriptor(void)
@@ -2828,8 +2797,7 @@ const app_t *settings_app_descriptor(void)
         .name = "Settings",
         .init = settings_init,
         .enter = settings_enter,
-        .pause = settings_pause,
-        .resume = settings_resume,
+        .exit = settings_exit,
     };
     return &app;
 }

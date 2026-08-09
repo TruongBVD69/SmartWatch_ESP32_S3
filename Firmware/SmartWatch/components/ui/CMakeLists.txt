@@ -5,6 +5,7 @@ idf_component_register(
         "ui_theme.c"
         "ui_squareline.c"
         "ui_squareline_theme.c"
+        "fonts/ui_font_vietnamese_18.c"
         "squareline/ui.c"
         "squareline/ui_helpers.c"
         "squareline/components/ui_comp.c"

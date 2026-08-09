@@ -21,6 +21,7 @@ typedef enum {
     EVENT_BLE,
     EVENT_WIFI,
     EVENT_WEATHER,
+    EVENT_MEDIA_SYNC,
 } event_id_t;
 
 typedef enum {
@@ -35,8 +36,6 @@ typedef enum {
 typedef enum {
     EVENT_APP_STATE_ENTERED = 0,
     EVENT_APP_STATE_EXITED,
-    EVENT_APP_STATE_PAUSED,
-    EVENT_APP_STATE_RESUMED,
 } event_app_state_kind_t;
 
 typedef struct {
@@ -108,6 +107,34 @@ typedef struct {
     char location[128];
     char display_name[128];
 } event_weather_t;
+
+typedef enum {
+    MEDIA_SYNC_KIND_VIDEO = 0,
+    MEDIA_SYNC_KIND_MUSIC,
+} media_sync_kind_t;
+
+typedef enum {
+    MEDIA_SYNC_STATE_IDLE = 0,
+    MEDIA_SYNC_STATE_CHECKING,
+    MEDIA_SYNC_STATE_DOWNLOADING,
+    MEDIA_SYNC_STATE_UP_TO_DATE,
+    MEDIA_SYNC_STATE_COMPLETE,
+    MEDIA_SYNC_STATE_ERROR,
+} media_sync_state_t;
+
+typedef struct {
+    media_sync_kind_t kind;
+    media_sync_state_t state;
+    esp_err_t last_error;
+    uint32_t total_count;
+    uint32_t missing_count;
+    uint32_t downloaded_count;
+    uint32_t current_item;
+    uint64_t current_bytes;
+    uint64_t current_size;
+    char file_name[96];
+    char message[96];
+} event_media_sync_t;
 
 typedef void (*event_bus_handler_t)(void *arg, esp_event_base_t base, int32_t id, void *data);
 

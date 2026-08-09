@@ -223,16 +223,7 @@ static esp_err_t camera_init(void)
     video_btn = create_mode_button(screen, "Video", CAMERA_MODE_VIDEO);
     lv_obj_align(video_btn, LV_ALIGN_TOP_RIGHT, -40, 350);
 
-    lv_obj_t *back_btn = lv_button_create(screen);
-    lv_obj_set_size(back_btn, 120, 42);
-    lv_obj_align(back_btn, LV_ALIGN_BOTTOM_MID, 0, -18);
-    lv_obj_set_style_radius(back_btn, 10, 0);
-    lv_obj_set_style_bg_color(back_btn, lv_color_hex(0x2C2C2E), 0);
-    lv_obj_add_event_cb(back_btn, back_click_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *back_label = lv_label_create(back_btn);
-    lv_label_set_text(back_label, LV_SYMBOL_LEFT " Back");
-    lv_obj_center(back_label);
+    (void)ui_manager_create_back_button(screen, back_click_cb, NULL);
 
     camera_update_ui();
     ui_manager_unlock();

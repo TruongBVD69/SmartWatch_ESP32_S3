@@ -53,11 +53,7 @@ static void route_input(const platform_input_event_t *input)
                 app_manager_open_root(APP_ID_WATCHFACE, NULL);
             }
         } else if (input->input == PLATFORM_INPUT_POWER) {
-            if (app_manager_can_go_back()) {
-                app_manager_back();
-            } else {
-                app_manager_open_root(APP_ID_WATCHFACE, NULL);
-            }
+            app_manager_open_root(APP_ID_WATCHFACE, NULL);
         }
     }
 

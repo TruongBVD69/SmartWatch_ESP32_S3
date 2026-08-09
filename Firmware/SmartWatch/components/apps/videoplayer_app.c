@@ -9,6 +9,7 @@
 #include "app_manager.h"
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_attr.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
@@ -23,6 +24,7 @@
 #include "ui_manager.h"
 #include "ui_sound.h"
 #include "audio_service.h"
+#include "media_sync_service.h"
 #include "storage_service.h"
 
 #include "storage_manager.h"
@@ -31,7 +33,7 @@
 #include "avi_player.h"
 #include "avi_def.h"
 
-#define MAX_VIDEO_FILES 10
+#define MAX_VIDEO_FILES 32
 #define DISP_WIDTH 320
 #define DISP_HEIGHT 200
 #define AVI_PLAYER_BUFFER_SIZE (60 * 1024)
@@ -59,6 +61,10 @@
 #define VIDEO_FRAME_PERIOD_US 33333
 #define VIDEO_PERF_REPORT_US 2000000
 #define VIDEO_MAX_LATE_FRAMES 4
+/* CONFIG_FREERTOS_HZ is 100, therefore waits below 10 ms round down to zero.
+ * A zero-tick delay only yields to equal/higher-priority tasks and can starve
+ * the idle task until the watchdog resets the device. */
+#define VIDEO_TASK_POLL_TICKS ((TickType_t)1)
 
 #define VIDEOPLAYER_SCREEN_WIDTH 410
 #define VIDEOPLAYER_SCREEN_HEIGHT 502
@@ -71,6 +77,7 @@
 
 LV_FONT_DECLARE(ui_font_Title);
 LV_FONT_DECLARE(ui_font_Subtitle);
+LV_FONT_DECLARE(ui_font_vietnamese_18);
 LV_FONT_DECLARE(lv_font_montserrat_14);
 LV_FONT_DECLARE(lv_font_montserrat_32);
 
@@ -80,6 +87,7 @@ static lv_obj_t *scroll_container;
 static lv_obj_t *playback_container;
 static lv_obj_t *canvas;
 static lv_obj_t *playback_title_label;
+static lv_obj_t *video_sync_status_label;
 
 static lv_color_t *canvas_buf[2] = {NULL};
 static int current_buf_idx = 0;
@@ -101,14 +109,15 @@ static TaskHandle_t video_decode_task_handle = NULL;
 static volatile bool video_decode_running = false;
 static bool video_frame_queues_use_caps = false;
 
-static char video_files[MAX_VIDEO_FILES][512];
+EXT_RAM_BSS_ATTR static char video_files[MAX_VIDEO_FILES][512];
+EXT_RAM_BSS_ATTR static char video_titles[MAX_VIDEO_FILES][192];
 static int video_file_count = 0;
 
 static volatile bool is_playing = false;
 static volatile bool loop_playback = false;
 static TaskHandle_t play_task_handle = NULL;
 static volatile bool play_task_uses_caps = false;
-static char playing_file_path[512];
+EXT_RAM_BSS_ATTR static char playing_file_path[512];
 
 static volatile bool is_paused = false;
 static volatile bool restart_requested = false;
@@ -131,13 +140,14 @@ static volatile uint32_t decoded_frame_count = 0;
 static volatile bool videoplayer_active = false;
 static volatile bool videoplayer_exiting = false;
 static volatile bool video_scan_in_progress = false;
+static volatile bool video_rescan_requested = false;
 static uint32_t video_render_stride = 1;
 static uint32_t last_progress_update_ms = 0;
 static StreamBufferHandle_t audio_stream = NULL;
 static TaskHandle_t audio_stream_task_handle = NULL;
 static volatile bool audio_stream_running = false;
 static volatile bool audio_stream_stopping = false;
-static bool audio_stream_uses_caps = false;
+static volatile bool audio_resume_fast_start = false;
 static volatile bool video_audio_enabled = false;
 static volatile bool video_audio_payload_started = false;
 static volatile uint32_t audio_drop_count = 0;
@@ -218,16 +228,26 @@ static void video_audio_task(void *arg)
     (void)arg;
     uint8_t chunk[VIDEO_AUDIO_CHUNK_SIZE];
     bool primed = false;
+    bool fast_resume = false;
 
     while (audio_stream_running) {
         if (is_paused && loop_playback) {
-            vTaskDelay(pdMS_TO_TICKS(5));
+            vTaskDelay(VIDEO_TASK_POLL_TICKS);
             continue;
+        }
+
+        if (audio_resume_fast_start) {
+            /* Audio already buffered before pause can be played immediately.
+             * If the buffer is empty, consume the first chunk that arrives
+             * instead of rebuilding the full startup prebuffer. */
+            audio_resume_fast_start = false;
+            fast_resume = true;
+            primed = true;
         }
 
         if (!primed && audio_stream &&
             xStreamBufferBytesAvailable(audio_stream) < VIDEO_AUDIO_PREBUFFER_BYTES) {
-            vTaskDelay(pdMS_TO_TICKS(2));
+            vTaskDelay(VIDEO_TASK_POLL_TICKS);
             continue;
         }
         primed = true;
@@ -237,9 +257,10 @@ static void video_audio_task(void *arg)
             read_len = xStreamBufferReceive(audio_stream, chunk, sizeof(chunk), pdMS_TO_TICKS(20));
         }
         if (read_len == 0) {
-            primed = false;
+            primed = fast_resume;
             continue;
         }
+        fast_resume = false;
 
         esp_err_t err = audio_service_write(chunk, read_len);
         if (err != ESP_OK && loop_playback) {
@@ -260,11 +281,10 @@ static void video_audio_stream_stop(void)
     audio_stream_stopping = true;
 
     audio_stream_running = false;
+    audio_resume_fast_start = false;
     TaskHandle_t task = audio_stream_task_handle;
     StreamBufferHandle_t stream = audio_stream;
-    bool use_caps = audio_stream_uses_caps;
     audio_stream = NULL;
-    audio_stream_uses_caps = false;
 
     if (task) {
         for (int i = 0; i < 50 && audio_stream_task_handle != NULL; i++) {
@@ -277,11 +297,7 @@ static void video_audio_stream_stop(void)
     }
 
     if (stream) {
-        if (use_caps) {
-            vStreamBufferDeleteWithCaps(stream);
-        } else {
-            vStreamBufferDelete(stream);
-        }
+        vStreamBufferDelete(stream);
     }
     video_audio_enabled = false;
     audio_stream_stopping = false;
@@ -292,13 +308,13 @@ static esp_err_t video_audio_stream_start(void)
     video_audio_stream_stop();
     audio_drop_count = 0;
     video_audio_payload_started = false;
+    audio_resume_fast_start = false;
 
-    audio_stream = xStreamBufferCreateWithCaps(VIDEO_AUDIO_BUFFER_SIZE, VIDEO_AUDIO_CHUNK_SIZE,
-                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    audio_stream_uses_caps = audio_stream != NULL;
-    if (audio_stream == NULL) {
-        audio_stream = xStreamBufferCreate(VIDEO_AUDIO_BUFFER_SIZE, VIDEO_AUDIO_CHUNK_SIZE);
-    }
+    /* xStreamBufferCreate() performs one ~48 KiB allocation, which the global
+     * SPIRAM malloc policy places in PSRAM (threshold: 1 KiB). Avoid the IDF
+     * 6.0.2 WithCaps delete path: it treats the statically-created stream as a
+     * semaphore before freeing its backing blocks and can double-free it. */
+    audio_stream = xStreamBufferCreate(VIDEO_AUDIO_BUFFER_SIZE, VIDEO_AUDIO_CHUNK_SIZE);
     if (audio_stream == NULL) {
         return ESP_ERR_NO_MEM;
     }
@@ -309,13 +325,8 @@ static esp_err_t video_audio_stream_start(void)
                                             VIDEO_AUDIO_CORE);
     if (ok != pdPASS) {
         audio_stream_running = false;
-        if (audio_stream_uses_caps) {
-            vStreamBufferDeleteWithCaps(audio_stream);
-        } else {
-            vStreamBufferDelete(audio_stream);
-        }
+        vStreamBufferDelete(audio_stream);
         audio_stream = NULL;
-        audio_stream_uses_caps = false;
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -438,7 +449,7 @@ static void video_decode_task(void *arg)
 
     while (video_decode_running) {
         if (is_paused && loop_playback) {
-            vTaskDelay(pdMS_TO_TICKS(5));
+            vTaskDelay(VIDEO_TASK_POLL_TICKS);
             continue;
         }
 
@@ -676,9 +687,59 @@ static void show_volume_osd(void)
     }
 }
 
+static const char *video_path_basename(const char *path)
+{
+    const char *slash = path != NULL ? strrchr(path, '/') : NULL;
+    return slash != NULL ? slash + 1 : (path != NULL ? path : "Unknown");
+}
+
+static void format_video_title(char *out, size_t out_size, const char *path)
+{
+    for (int i = 0; i < video_file_count; ++i) {
+        if (strcmp(video_files[i], path) == 0 && video_titles[i][0] != '\0') {
+            snprintf(out, out_size, "%s", video_titles[i]);
+            return;
+        }
+    }
+
+    snprintf(out, out_size, "%s", video_path_basename(path));
+    size_t length = strlen(out);
+    if (length > 4 && strcasecmp(out + length - 4, ".avi") == 0) {
+        out[length - 4] = '\0';
+    }
+}
+
+static void load_video_titles_locked(void)
+{
+    memset(video_titles, 0, sizeof(video_titles));
+    FILE *file = fopen("/sdcard/video/.titles.tsv", "rb");
+    if (file == NULL) return;
+
+    char line[384];
+    int loaded = 0;
+    while (fgets(line, sizeof(line), file) != NULL) {
+        char *tab = strchr(line, '\t');
+        if (tab == NULL) continue;
+        *tab++ = '\0';
+        tab[strcspn(tab, "\r\n")] = '\0';
+        if (line[0] == '\0' || tab[0] == '\0') continue;
+        for (int i = 0; i < video_file_count; ++i) {
+            if (strcmp(video_path_basename(video_files[i]), line) == 0) {
+                snprintf(video_titles[i], sizeof(video_titles[i]), "%s", tab);
+                loaded++;
+                break;
+            }
+        }
+    }
+    fclose(file);
+    ESP_LOGI(TAG, "Loaded %d UTF-8 video display title%s", loaded,
+             loaded == 1 ? "" : "s");
+}
+
 static void scan_video_files(void)
 {
     video_file_count = 0;
+    memset(video_titles, 0, sizeof(video_titles));
 
     if (!storage_service_lock(5000)) {
         ESP_LOGW(TAG, "SD busy; skip video scan");
@@ -710,6 +771,8 @@ static void scan_video_files(void)
         }
         closedir(dir);
     }
+
+    load_video_titles_locked();
 
     storage_service_unlock();
 }
@@ -872,7 +935,7 @@ static void audio_set_clock_callback(uint32_t rate, uint32_t bits_cfg, uint32_t 
 
     ui_sound_stop();
     audio_service_stop();
-    vTaskDelay(pdMS_TO_TICKS(5));
+    vTaskDelay(VIDEO_TASK_POLL_TICKS);
     
     platform_audio_config_t config = {
         .sample_rate_hz = rate,
@@ -926,12 +989,7 @@ bool videoplayer_app_handle_back(void)
 static void back_async_cb(void *arg)
 {
     (void)arg;
-    esp_err_t err = ESP_OK;
-    if (app_manager_can_go_back()) {
-        err = app_manager_back();
-    } else {
-        err = app_manager_open_root(APP_ID_WATCHFACE, NULL);
-    }
+    esp_err_t err = app_manager_back();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Back navigation failed: %s", esp_err_to_name(err));
     }
@@ -963,6 +1021,7 @@ static void play_pause_click_cb(lv_event_t *e)
     esp_err_t err = ESP_OK;
 
     if (!is_paused) {
+        audio_resume_fast_start = false;
         err = avi_player_pause();
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Pause request failed: %s", esp_err_to_name(err));
@@ -988,6 +1047,7 @@ static void play_pause_click_cb(lv_event_t *e)
             }
         }
         pause_started_us = 0;
+        audio_resume_fast_start = true;
         is_paused = false;
         ESP_LOGI(TAG, "Video resumed after %"PRId64" ms at frame=%"PRIu32,
                  paused_us / 1000, current_frame);
@@ -1199,10 +1259,9 @@ static void videoplayer_open_file(const char *path)
         return;
     }
 
-    const char *filename = strrchr(path, '/');
-    if (filename) filename++;
-    else filename = path;
-    lv_label_set_text(playback_title_label, filename);
+    char display_title[192];
+    format_video_title(display_title, sizeof(display_title), path);
+    lv_label_set_text(playback_title_label, display_title);
 
     lv_obj_add_flag(list_container, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(playback_container, LV_OBJ_FLAG_HIDDEN);
@@ -1334,17 +1393,16 @@ static void refresh_list(void)
         lv_obj_remove_flag(icon_label, LV_OBJ_FLAG_CLICKABLE);
 
         // Text
-        const char *filename = strrchr(video_files[i], '/');
-        if (filename) filename++;
-        else filename = video_files[i];
+        char display_title[192];
+        format_video_title(display_title, sizeof(display_title), video_files[i]);
 
         lv_obj_t *title = lv_label_create(button);
-        lv_label_set_text(title, filename);
+        lv_label_set_text(title, display_title);
         lv_obj_set_width(title, 200);
         lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
         lv_obj_align(title, LV_ALIGN_LEFT_MID, 52, 0);
         lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFFFF), 0);
-        lv_obj_set_style_text_font(title, &ui_font_Title, 0);
+        lv_obj_set_style_text_font(title, &ui_font_vietnamese_18, 0);
         lv_obj_remove_flag(title, LV_OBJ_FLAG_CLICKABLE);
 
         // Arrow
@@ -1385,7 +1443,72 @@ static void video_scan_task(void *arg)
         refresh_list();
         ui_manager_unlock();
     }
+    if (video_rescan_requested && videoplayer_active) {
+        video_rescan_requested = false;
+        video_scan_in_progress = true;
+        if (xTaskCreatePinnedToCore(video_scan_task, "video_scan", 4096, NULL,
+                                    VIDEO_SCAN_PRIORITY, NULL, VIDEO_SCAN_CORE) != pdPASS) {
+            video_scan_in_progress = false;
+        }
+    }
     vTaskDelete(NULL);
+}
+
+static void video_schedule_scan(void)
+{
+    if (video_scan_in_progress) {
+        video_rescan_requested = true;
+        return;
+    }
+    video_rescan_requested = false;
+    video_scan_in_progress = true;
+    if (xTaskCreatePinnedToCore(video_scan_task, "video_scan", 4096, NULL, VIDEO_SCAN_PRIORITY,
+                                NULL, VIDEO_SCAN_CORE) != pdPASS) {
+        video_scan_in_progress = false;
+        ESP_LOGW(TAG, "Failed to create video scan task");
+    }
+}
+
+static void video_sync_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    (void)base;
+    if (id != EVENT_MEDIA_SYNC || data == NULL || !videoplayer_active) return;
+    const event_media_sync_t *event = (const event_media_sync_t *)data;
+    if (event->kind != MEDIA_SYNC_KIND_VIDEO) return;
+
+    char text[96];
+    if (event->state == MEDIA_SYNC_STATE_CHECKING) {
+        snprintf(text, sizeof(text), "Checking online library...");
+    } else if (event->state == MEDIA_SYNC_STATE_DOWNLOADING) {
+        unsigned percent = event->current_size > 0
+                               ? (unsigned)((event->current_bytes * 100U) / event->current_size)
+                               : 0;
+        snprintf(text, sizeof(text), "Downloading %"PRIu32"/%"PRIu32" - %u%%",
+                 event->current_item, event->missing_count, percent);
+    } else {
+        snprintf(text, sizeof(text), "%s", event->message);
+    }
+
+    if (ui_manager_lock(250)) {
+        if (video_sync_status_label != NULL) {
+            lv_label_set_text(video_sync_status_label, text);
+            lv_obj_set_style_text_color(video_sync_status_label,
+                                        event->state == MEDIA_SYNC_STATE_ERROR
+                                            ? lv_color_hex(0xFF453A)
+                                            : event->state == MEDIA_SYNC_STATE_COMPLETE ||
+                                                      event->state == MEDIA_SYNC_STATE_UP_TO_DATE
+                                                  ? lv_color_hex(0x30D158)
+                                                  : lv_color_hex(0x8E8E93),
+                                        0);
+        }
+        ui_manager_unlock();
+    }
+    if (event->state == MEDIA_SYNC_STATE_COMPLETE ||
+        event->state == MEDIA_SYNC_STATE_UP_TO_DATE ||
+        event->state == MEDIA_SYNC_STATE_ERROR) {
+        video_schedule_scan();
+    }
 }
 
 static esp_err_t videoplayer_init(void)
@@ -1406,20 +1529,7 @@ static esp_err_t videoplayer_init(void)
     lv_obj_clear_flag(list_container, LV_OBJ_FLAG_SCROLLABLE);
 
     // Back Button (Top Left)
-    lv_obj_t *list_back_btn = lv_button_create(list_container);
-    lv_obj_set_size(list_back_btn, 54, 54);
-    lv_obj_align(list_back_btn, LV_ALIGN_TOP_LEFT, 22, 4);
-    lv_obj_set_style_radius(list_back_btn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(list_back_btn, lv_color_hex(0x1C1C1E), 0);
-    lv_obj_set_style_border_width(list_back_btn, 0, 0);
-    lv_obj_clear_flag(list_back_btn, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(list_back_btn, list_back_click_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *list_back_icon = lv_label_create(list_back_btn);
-    lv_label_set_text(list_back_icon, LV_SYMBOL_LEFT);
-    lv_obj_set_style_text_color(list_back_icon, lv_color_hex(0xFFFFFFFF), 0);
-    lv_obj_set_style_text_font(list_back_icon, &lv_font_montserrat_32, 0);
-    lv_obj_center(list_back_icon);
+    (void)ui_manager_create_back_button(list_container, list_back_click_cb, NULL);
 
     // Title
     lv_obj_t *title_label = lv_label_create(list_container);
@@ -1427,6 +1537,15 @@ static esp_err_t videoplayer_init(void)
     lv_obj_set_style_text_color(title_label, lv_color_hex(0xFFFFFFFF), 0);
     lv_obj_set_style_text_font(title_label, &ui_font_Title, 0);
     lv_obj_align(title_label, LV_ALIGN_TOP_MID, 0, 18);
+
+    video_sync_status_label = lv_label_create(list_container);
+    lv_label_set_text(video_sync_status_label, "");
+    lv_obj_set_width(video_sync_status_label, 280);
+    lv_label_set_long_mode(video_sync_status_label, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(video_sync_status_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(video_sync_status_label, lv_color_hex(0x8E8E93), 0);
+    lv_obj_set_style_text_font(video_sync_status_label, &lv_font_montserrat_14, 0);
+    lv_obj_align(video_sync_status_label, LV_ALIGN_TOP_MID, 0, 40);
 
     // Scroll container
     scroll_container = lv_obj_create(list_container);
@@ -1457,20 +1576,8 @@ static esp_err_t videoplayer_init(void)
     lv_obj_add_flag(playback_container, LV_OBJ_FLAG_HIDDEN);
 
     // Back Button (Top Left)
-    lv_obj_t *back_btn = lv_button_create(playback_container);
-    lv_obj_set_size(back_btn, 54, 54);
-    lv_obj_align(back_btn, LV_ALIGN_TOP_LEFT, 32, 32);
-    lv_obj_set_style_radius(back_btn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(back_btn, lv_color_hex(0x1C1C1E), 0);
-    lv_obj_set_style_border_width(back_btn, 0, 0);
-    lv_obj_clear_flag(back_btn, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(back_btn, playback_back_click_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *back_icon = lv_label_create(back_btn);
-    lv_label_set_text(back_icon, LV_SYMBOL_LEFT);
-    lv_obj_set_style_text_color(back_icon, lv_color_hex(0xFFFFFFFF), 0);
-    lv_obj_set_style_text_font(back_icon, &lv_font_montserrat_32, 0);
-    lv_obj_center(back_icon);
+    (void)ui_manager_create_back_button(playback_container,
+                                        playback_back_click_cb, NULL);
 
     // Canvas object for display
     canvas = lv_canvas_create(playback_container);
@@ -1485,7 +1592,7 @@ static esp_err_t videoplayer_init(void)
     lv_label_set_long_mode(playback_title_label, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(playback_title_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(playback_title_label, lv_color_hex(0x8E8E93), 0);
-    lv_obj_set_style_text_font(playback_title_label, &ui_font_Subtitle, 0);
+    lv_obj_set_style_text_font(playback_title_label, &ui_font_vietnamese_18, 0);
     lv_obj_align(playback_title_label, LV_ALIGN_CENTER, 0, 75);
 
     // Progress container
@@ -1628,7 +1735,7 @@ static esp_err_t videoplayer_init(void)
     lv_obj_center(volume_osd_label);
 
     ui_manager_unlock();
-    return ESP_OK;
+    return event_bus_subscribe(EVENT_MEDIA_SYNC, video_sync_event_handler, NULL);
 }
 
 static esp_err_t videoplayer_enter(void *param)
@@ -1646,17 +1753,22 @@ static esp_err_t videoplayer_enter(void *param)
         lv_obj_add_flag(playback_container, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(list_container, LV_OBJ_FLAG_HIDDEN);
         show_scan_message_locked(video_scan_in_progress ? "Scanning videos..." : "Scanning videos...");
+        lv_label_set_text(video_sync_status_label, "Checking online library...");
         ui_manager_unlock();
     } else {
         ESP_LOGW(TAG, "Failed to refresh list: display lock timeout");
     }
 
-    if (!video_scan_in_progress) {
-        video_scan_in_progress = true;
-        if (xTaskCreatePinnedToCore(video_scan_task, "video_scan", 4096, NULL, VIDEO_SCAN_PRIORITY,
-                                    NULL, VIDEO_SCAN_CORE) != pdPASS) {
-            video_scan_in_progress = false;
-            ESP_LOGW(TAG, "Failed to create video scan task");
+    video_schedule_scan();
+    esp_err_t sync_err = media_sync_service_request(MEDIA_SYNC_KIND_VIDEO);
+    if (sync_err != ESP_OK && sync_err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "Cannot start video sync: %s", esp_err_to_name(sync_err));
+    } else if (sync_err == ESP_ERR_INVALID_STATE) {
+        event_media_sync_t snapshot = {0};
+        if (media_sync_service_get_snapshot(&snapshot) == ESP_OK &&
+            snapshot.kind != MEDIA_SYNC_KIND_VIDEO && ui_manager_lock(250)) {
+            lv_label_set_text(video_sync_status_label, "Media sync busy; using local files");
+            ui_manager_unlock();
         }
     }
     return ESP_OK;
@@ -1675,11 +1787,6 @@ static esp_err_t videoplayer_exit(void)
     return ESP_OK;
 }
 
-static esp_err_t videoplayer_pause(void)
-{
-    return videoplayer_exit();
-}
-
 const app_t *videoplayer_app_descriptor(void)
 {
     static const app_t app = {
@@ -1688,7 +1795,6 @@ const app_t *videoplayer_app_descriptor(void)
         .init = videoplayer_init,
         .enter = videoplayer_enter,
         .exit = videoplayer_exit,
-        .pause = videoplayer_pause,
     };
     return &app;
 }

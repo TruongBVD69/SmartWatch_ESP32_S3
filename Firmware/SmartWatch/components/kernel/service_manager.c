@@ -11,7 +11,7 @@
 #include "freertos/task.h"
 #include "logger.h"
 
-#define MAX_SERVICES 8
+#define MAX_SERVICES 16
 #define SERVICE_START_RETRIES 3
 #define SERVICE_RETRY_DELAY_MS 100
 #define SERVICE_HEALTH_LOG_MS 30000
@@ -145,9 +145,14 @@ static void health_task(void *arg)
     (void)arg;
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(SERVICE_HEALTH_LOG_MS));
-        LOGI(TAG, "Health: heap=%" PRIu32 " min=%" PRIu32 " psram=%" PRIu32,
-             esp_get_free_heap_size(), esp_get_minimum_free_heap_size(),
-             heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        LOGI(TAG,
+             "Health: internal=%" PRIu32 " largest_internal=%" PRIu32
+             " min_internal=%" PRIu32 " psram=%" PRIu32 " min_psram=%" PRIu32,
+             heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+             heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         for (size_t i = 0; i < service_count; ++i) {
             if (runtime[i].state == SERVICE_STATE_READY &&
                 services[i]->health_check != NULL) {

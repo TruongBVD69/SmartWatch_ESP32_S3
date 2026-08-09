@@ -227,8 +227,11 @@ esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config)
     bsp_log_memory("before_i2s_new_channel");
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(CONFIG_BSP_I2S_NUM, I2S_ROLE_MASTER);
     chan_cfg.auto_clear = true; // Auto clear the legacy data in the DMA buffer
-    chan_cfg.dma_desc_num = 3;
-    chan_cfg.dma_frame_num = 128;
+    /* Keep enough queued audio for SD reads, PCM visualization and short task
+     * preemptions. The old 3 x 128 ring held only ~8.7 ms at 44.1 kHz stereo,
+     * which was easy to underrun and produced audible crackling. */
+    chan_cfg.dma_desc_num = 8;
+    chan_cfg.dma_frame_num = 256;
 
     i2s_chan_handle_t *tx_chan = i2s_init_need_tx && i2s_tx_chan == NULL ? &i2s_tx_chan : NULL;
     i2s_chan_handle_t *rx_chan = i2s_init_need_rx && i2s_rx_chan == NULL ? &i2s_rx_chan : NULL;
