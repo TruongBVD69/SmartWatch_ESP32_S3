@@ -19,6 +19,7 @@
 #include "freertos/queue.h"
 #include "freertos/stream_buffer.h"
 #include "lvgl.h"
+#include "src/misc/cache/instance/lv_image_cache.h"
 #include "screen_manager.h"
 #include "session_manager.h"
 #include "ui_manager.h"
@@ -26,6 +27,7 @@
 #include "audio_service.h"
 #include "media_sync_service.h"
 #include "storage_service.h"
+#include "youtube_service.h"
 
 #include "storage_manager.h"
 #include "esp_heap_caps.h"
@@ -87,7 +89,10 @@ static lv_obj_t *scroll_container;
 static lv_obj_t *playback_container;
 static lv_obj_t *canvas;
 static lv_obj_t *playback_title_label;
+static lv_obj_t *youtube_spinner;
+static atomic_bool youtube_worker_busy;
 static lv_obj_t *video_sync_status_label;
+static lv_obj_t *youtube_status;
 
 static lv_color_t *canvas_buf[2] = {NULL};
 static int current_buf_idx = 0;
@@ -118,6 +123,14 @@ static volatile bool loop_playback = false;
 static TaskHandle_t play_task_handle = NULL;
 static volatile bool play_task_uses_caps = false;
 EXT_RAM_BSS_ATTR static char playing_file_path[512];
+EXT_RAM_BSS_ATTR static char playing_title[YOUTUBE_TITLE_MAX];
+static bool youtube_playback;
+static atomic_uint youtube_seek_request = UINT32_MAX;
+static atomic_bool youtube_high_quality;
+static bool youtube_slider_dragging;
+static uint32_t youtube_clock_origin_frame;
+static lv_obj_t *youtube_quality_button;
+static lv_obj_t *youtube_quality_label;
 
 static volatile bool is_paused = false;
 static volatile bool restart_requested = false;
@@ -144,6 +157,8 @@ static volatile bool video_rescan_requested = false;
 static uint32_t video_render_stride = 1;
 static uint32_t last_progress_update_ms = 0;
 static StreamBufferHandle_t audio_stream = NULL;
+static StaticStreamBuffer_t audio_stream_control;
+static uint8_t *audio_stream_storage;
 static TaskHandle_t audio_stream_task_handle = NULL;
 static volatile bool audio_stream_running = false;
 static volatile bool audio_stream_stopping = false;
@@ -161,6 +176,7 @@ static uint32_t video_decode_error_logs = 0;
 static esp_err_t init_jpeg_decoder(void);
 static void deinit_jpeg_decoder(void);
 static void update_playback_progress(uint32_t now_ms);
+static void youtube_play_task(void *arg);
 
 static void video_log_memory(const char *stage)
 {
@@ -282,22 +298,16 @@ static void video_audio_stream_stop(void)
 
     audio_stream_running = false;
     audio_resume_fast_start = false;
-    TaskHandle_t task = audio_stream_task_handle;
-    StreamBufferHandle_t stream = audio_stream;
-    audio_stream = NULL;
-
-    if (task) {
-        for (int i = 0; i < 50 && audio_stream_task_handle != NULL; i++) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-        if (audio_stream_task_handle != NULL && task != xTaskGetCurrentTaskHandle()) {
-            vTaskDelete(task);
-            audio_stream_task_handle = NULL;
-        }
+    for (int i = 0; i < 50 && audio_stream_task_handle != NULL; i++) {
+        vTaskDelay(VIDEO_TASK_POLL_TICKS);
     }
-
-    if (stream) {
-        vStreamBufferDelete(stream);
+    if (audio_stream_task_handle == NULL && audio_stream != NULL) {
+        vStreamBufferDelete(audio_stream);
+        audio_stream = NULL;
+        heap_caps_free(audio_stream_storage);
+        audio_stream_storage = NULL;
+    } else if (audio_stream_task_handle != NULL) {
+        ESP_LOGW(TAG, "Video audio worker still stopping");
     }
     video_audio_enabled = false;
     audio_stream_stopping = false;
@@ -306,16 +316,24 @@ static void video_audio_stream_stop(void)
 static esp_err_t video_audio_stream_start(void)
 {
     video_audio_stream_stop();
+    if (audio_stream != NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
     audio_drop_count = 0;
     video_audio_payload_started = false;
     audio_resume_fast_start = false;
 
-    /* xStreamBufferCreate() performs one ~48 KiB allocation, which the global
-     * SPIRAM malloc policy places in PSRAM (threshold: 1 KiB). Avoid the IDF
-     * 6.0.2 WithCaps delete path: it treats the statically-created stream as a
-     * semaphore before freeing its backing blocks and can double-free it. */
-    audio_stream = xStreamBufferCreate(VIDEO_AUDIO_BUFFER_SIZE, VIDEO_AUDIO_CHUNK_SIZE);
+    // The extra byte is the stream buffer's empty/full sentinel.
+    audio_stream_storage = heap_caps_malloc(VIDEO_AUDIO_BUFFER_SIZE + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (audio_stream_storage == NULL) {
+        ESP_LOGW(TAG, "Video audio PCM allocation failed in PSRAM");
+        return ESP_ERR_NO_MEM;
+    }
+    audio_stream = xStreamBufferCreateStatic(VIDEO_AUDIO_BUFFER_SIZE + 1, VIDEO_AUDIO_CHUNK_SIZE,
+                                              audio_stream_storage, &audio_stream_control);
     if (audio_stream == NULL) {
+        heap_caps_free(audio_stream_storage);
+        audio_stream_storage = NULL;
         return ESP_ERR_NO_MEM;
     }
 
@@ -327,6 +345,10 @@ static esp_err_t video_audio_stream_start(void)
         audio_stream_running = false;
         vStreamBufferDelete(audio_stream);
         audio_stream = NULL;
+        heap_caps_free(audio_stream_storage);
+        audio_stream_storage = NULL;
+        ESP_LOGW(TAG, "Video audio worker allocation failed: largest_internal=%u",
+                 (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -353,6 +375,55 @@ static void set_playback_message(const char *message)
     }
 }
 
+static void rotate_loading_arc(void *obj, int32_t angle)
+{
+    lv_arc_set_rotation(obj, angle);
+}
+
+static void youtube_set_loading(lv_obj_t *arc, bool show)
+{
+    lv_anim_delete(arc, NULL);
+    if (!show) {
+        lv_obj_add_flag(arc, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_obj_remove_flag(arc, LV_OBJ_FLAG_HIDDEN);
+    lv_anim_t spin;
+    lv_anim_init(&spin);
+    lv_anim_set_var(&spin, arc);
+    lv_anim_set_exec_cb(&spin, rotate_loading_arc);
+    lv_anim_set_values(&spin, 0, 360);
+    lv_anim_set_duration(&spin, 950);
+    lv_anim_set_repeat_count(&spin, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(&spin);
+}
+
+static lv_obj_t *youtube_loading_arc(lv_obj_t *parent)
+{
+    lv_obj_t *arc = lv_arc_create(parent);
+    lv_obj_set_size(arc, 48, 48);
+    lv_obj_remove_style_all(arc);
+    lv_obj_set_style_bg_color(arc, lv_color_hex(0x111114), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(arc, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(arc, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(arc, 8, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(arc, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(arc, 4, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(arc, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(arc, lv_color_hex(0xFF575F), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(arc, true, LV_PART_INDICATOR);
+    lv_arc_set_bg_angles(arc, 0, 360);
+    lv_arc_set_angles(arc, 0, 85);
+    lv_obj_remove_flag(arc, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(arc, LV_OBJ_FLAG_HIDDEN);
+    return arc;
+}
+
+static void youtube_show_buffering(bool show)
+{
+    youtube_set_loading(youtube_spinner, show);
+}
+
 static void log_decode_error(const char *message)
 {
     if (video_decode_error_logs < VIDEO_DECODE_ERROR_LOG_LIMIT) {
@@ -361,31 +432,36 @@ static void log_decode_error(const char *message)
     }
 }
 
+static void show_video_time(lv_obj_t *label, unsigned seconds)
+{
+    if (seconds >= 3600) {
+        lv_label_set_text_fmt(label, "%u:%02u:%02u", seconds / 3600, (seconds / 60) % 60, seconds % 60);
+    } else {
+        lv_label_set_text_fmt(label, "%02u:%02u", seconds / 60, seconds % 60);
+    }
+}
+
 static void update_playback_progress(uint32_t now_ms)
 {
+    if (youtube_playback && (youtube_slider_dragging ||
+        atomic_load(&youtube_seek_request) != UINT32_MAX)) return;
+
     if (now_ms - last_progress_update_ms < VIDEO_PROGRESS_UPDATE_MS) {
         return;
     }
     last_progress_update_ms = now_ms;
 
-    if (video_total_frames == 0 || video_fps == 0) {
+    if (video_fps == 0 || (video_total_frames == 0 && !youtube_playback)) {
         return;
     }
 
     uint32_t current_secs = current_frame / video_fps;
-    int progress_pct = (current_frame * 100) / video_total_frames;
-    if (progress_pct > 100) {
-        progress_pct = 100;
+    if (video_progress_bar && video_total_frames > 0) {
+        unsigned progress = youtube_playback ? current_secs : (current_frame * 100) / video_total_frames;
+        lv_slider_set_value(video_progress_bar, progress, LV_ANIM_OFF);
     }
-    if (video_progress_bar) {
-        lv_bar_set_value(video_progress_bar, progress_pct, LV_ANIM_OFF);
-    }
-    char time_buf[16];
-    snprintf(time_buf, sizeof(time_buf), "%02u:%02u",
-             (unsigned int)(current_secs / 60),
-             (unsigned int)(current_secs % 60));
     if (time_elapsed_label) {
-        lv_label_set_text(time_elapsed_label, time_buf);
+        show_video_time(time_elapsed_label, current_secs);
     }
 }
 
@@ -470,13 +546,14 @@ static void video_decode_task(void *arg)
         const int64_t now_us = esp_timer_get_time();
         if (video_start_us > 0) {
             const uint32_t frame_period_us = video_source_frame_period_us();
+            const uint32_t relative_frame = frame_no - 1U - (youtube_playback ? youtube_clock_origin_frame : 0);
             if (displayed_frame_count == 0) {
-                video_start_us = now_us - ((int64_t)(frame_no - 1U) * frame_period_us);
+                video_start_us = now_us - ((int64_t)relative_frame * frame_period_us);
             }
-            const int64_t expected_us = video_start_us + ((int64_t)(frame_no - 1U) * frame_period_us);
+            const int64_t expected_us = video_start_us + ((int64_t)relative_frame * frame_period_us);
             const int64_t max_late_us = (int64_t)video_display_frame_period_us() * VIDEO_MAX_LATE_FRAMES;
             if (displayed_frame_count > 0 && now_us > expected_us + max_late_us) {
-                video_start_us = now_us - ((int64_t)(frame_no - 1U) * frame_period_us);
+                video_start_us = now_us - ((int64_t)relative_frame * frame_period_us);
                 dropped_frame_count++;
                 goto release_slot;
             }
@@ -530,12 +607,13 @@ static void video_decode_task(void *arg)
             deinit_jpeg_decoder();
             goto release_slot;
         }
-        deinit_jpeg_decoder();
+        if (!youtube_playback) deinit_jpeg_decoder();
         decoded_frame_count++;
 
         if (ui_manager_lock(100)) {
             if (canvas != NULL) {
                 lv_canvas_set_buffer(canvas, canvas_buf[next_buf_idx], DISP_WIDTH, DISP_HEIGHT, LV_COLOR_FORMAT_RGB565);
+                lv_obj_remove_flag(canvas, LV_OBJ_FLAG_HIDDEN);
                 current_buf_idx = next_buf_idx;
                 rendered_frame_count++;
                 displayed_frame_count++;
@@ -871,7 +949,8 @@ static void video_cb(frame_data_t *data, void *arg)
         return;
     }
 
-    if (video_audio_enabled && video_audio_payload_started && audio_stream && displayed_frame_count > 0) {
+    if (!youtube_playback && video_audio_enabled && video_audio_payload_started &&
+        audio_stream && displayed_frame_count > 0) {
         size_t audio_used = xStreamBufferBytesAvailable(audio_stream);
         if (audio_used < VIDEO_AUDIO_LOW_WATER_BYTES) {
             dropped_frame_count++;
@@ -936,27 +1015,32 @@ static void audio_set_clock_callback(uint32_t rate, uint32_t bits_cfg, uint32_t 
     ui_sound_stop();
     audio_service_stop();
     vTaskDelay(VIDEO_TASK_POLL_TICKS);
-    
+
+    // Reserve the worker's internal stack before opening the codec's DMA ring.
+    // It waits for PCM and the AVI producer stays disabled until both are ready.
+    esp_err_t err = video_audio_stream_start();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Video audio stream start failed: %s", esp_err_to_name(err));
+        return;
+    }
+
     platform_audio_config_t config = {
         .sample_rate_hz = rate,
         .channels = ch,
         .bits_per_sample = bits_cfg
     };
-    esp_err_t err = audio_service_start(&config, true, false);
+    err = audio_service_start(&config, true, false);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Video audio start failed: %s", esp_err_to_name(err));
         video_log_memory("video_i2s_open_failed");
+        video_audio_stream_stop();
         return;
     }
     video_log_memory("after_video_i2s_open");
     audio_service_set_volume(current_volume_percent);
-    err = video_audio_stream_start();
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Video audio stream start failed: %s", esp_err_to_name(err));
-        audio_service_stop();
-        return;
-    }
     video_audio_enabled = true;
+    ESP_LOGI("display_perf", "Video audio ready: rate=%lu ch=%lu pcm_psram=%u",
+             (unsigned long)rate, (unsigned long)ch, (unsigned int)VIDEO_AUDIO_BUFFER_SIZE);
     ESP_LOGI(TAG, "AVI audio enabled: internal=%u largest_internal=%u psram=%u",
              (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
@@ -1010,9 +1094,51 @@ static void playback_back_click_cb(lv_event_t *e)
     (void)videoplayer_app_handle_back();
 }
 
+static void youtube_seek_to(unsigned seconds)
+{
+    if (!loop_playback || !video_total_frames || !video_fps) return;
+    const uint32_t total = video_total_frames / video_fps;
+    if (seconds >= total) seconds = total ? total - 1 : 0;
+    atomic_store(&youtube_seek_request, seconds);
+    lv_slider_set_value(video_progress_bar, seconds, LV_ANIM_OFF);
+    show_video_time(time_elapsed_label, seconds);
+    youtube_show_buffering(true);
+}
+
+static void youtube_slider_event(lv_event_t *event)
+{
+    if (!youtube_playback || !loop_playback) return;
+    lv_event_code_t code = lv_event_get_code(event);
+    if (code == LV_EVENT_PRESSED) youtube_slider_dragging = true;
+    if (code == LV_EVENT_VALUE_CHANGED && youtube_slider_dragging) {
+        show_video_time(time_elapsed_label, lv_slider_get_value(video_progress_bar));
+    }
+    if (code == LV_EVENT_RELEASED && youtube_slider_dragging) {
+        youtube_slider_dragging = false;
+        youtube_seek_to(lv_slider_get_value(video_progress_bar));
+    } else if (code == LV_EVENT_PRESS_LOST) {
+        youtube_slider_dragging = false;
+    }
+}
+
+static void youtube_quality_event(lv_event_t *event)
+{
+    (void)event;
+    if (!youtube_playback || !loop_playback) return;
+    bool high = !atomic_load(&youtube_high_quality);
+    atomic_store(&youtube_high_quality, high);
+    lv_label_set_text(youtube_quality_label, high ? "Nét" : "Tiết kiệm");
+    youtube_seek_to(current_frame / YOUTUBE_STREAM_FPS);
+}
+
 static void rewind_click_cb(lv_event_t *e)
 {
-    restart_requested = true;
+    if (youtube_playback) {
+        unsigned seconds = current_frame / YOUTUBE_STREAM_FPS;
+        youtube_seek_to(seconds > 30 ? seconds - 30 : 0);
+    } else {
+        restart_requested = true;
+    }
 }
 
 static void play_pause_click_cb(lv_event_t *e)
@@ -1022,7 +1148,7 @@ static void play_pause_click_cb(lv_event_t *e)
 
     if (!is_paused) {
         audio_resume_fast_start = false;
-        err = avi_player_pause();
+        if (!youtube_playback) err = avi_player_pause();
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Pause request failed: %s", esp_err_to_name(err));
             return;
@@ -1031,7 +1157,7 @@ static void play_pause_click_cb(lv_event_t *e)
         is_paused = true;
         ESP_LOGI(TAG, "Video paused at frame=%"PRIu32, current_frame);
     } else {
-        err = avi_player_resume();
+        if (!youtube_playback) err = avi_player_resume();
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Resume request failed: %s", esp_err_to_name(err));
             return;
@@ -1064,7 +1190,11 @@ static void play_pause_click_cb(lv_event_t *e)
 
 static void forward_click_cb(lv_event_t *e)
 {
-    skip_frames += (int)(video_fps > 0 ? video_fps : VIDEO_TARGET_FPS);
+    if (youtube_playback) {
+        youtube_seek_to(current_frame / YOUTUBE_STREAM_FPS + 30);
+    } else {
+        skip_frames += (int)(video_fps > 0 ? video_fps : VIDEO_TARGET_FPS);
+    }
 }
 
 static void vol_down_click_cb(lv_event_t *e)
@@ -1253,17 +1383,211 @@ static void avi_play_task(void *arg)
     delete_play_task();
 }
 
-static void videoplayer_open_file(const char *path)
+#define YOUTUBE_REBUFFER_FRAMES (2 * YOUTUBE_STREAM_FPS)
+#define YOUTUBE_AUDIO_LEAD_FRAMES 2
+
+static esp_err_t youtube_play_frames(youtube_stream_t *stream)
 {
-    if (is_playing) {
+    const int64_t frame_us = 1000000 / YOUTUBE_STREAM_FPS;
+    bool buffering = true;
+    unsigned buffer_goal = current_frame ? YOUTUBE_STREAM_SEEK_PREBUFFER : YOUTUBE_STREAM_PREBUFFER;
+    uint32_t audio_submitted = current_frame;
+    int64_t next_frame_us = 0;
+    int64_t keep_awake_us = 0;
+    unsigned rebuffer_count = 0;
+    while (loop_playback && !videoplayer_exiting) {
+        const int64_t now = esp_timer_get_time();
+        if (now >= keep_awake_us) {
+            session_manager_note_activity(SESSION_REASON_POWER_EVENT);
+            keep_awake_us = now + 1000000;
+        }
+        esp_err_t stream_result = ESP_OK;
+        const bool finished = youtube_stream_finished(stream, &stream_result);
+        const unsigned queued = youtube_stream_queued(stream);
+        if (atomic_load(&youtube_seek_request) != UINT32_MAX) {
+            if (queued || finished) return ESP_OK;
+            vTaskDelay(1);
+            continue;
+        }
+        if (queued == 0 && finished) {
+            if (next_frame_us > now) {
+                vTaskDelay(1);
+                continue;
+            }
+            return stream_result;
+        }
+        if (!queued && !buffering) {
+            buffering = true;
+            buffer_goal = YOUTUBE_REBUFFER_FRAMES;
+            ESP_LOGI("display_perf", "YouTube underrun: count=%u frame=%"PRIu32, ++rebuffer_count, current_frame);
+            if (ui_manager_lock(300)) {
+                youtube_show_buffering(true);
+                ui_manager_unlock();
+            }
+        }
+        if (buffering) {
+            if (!finished && queued < buffer_goal) {
+                vTaskDelay(1);
+                continue;
+            }
+            if (ui_manager_lock(300)) {
+                youtube_show_buffering(false);
+                unsigned duration = youtube_stream_duration(stream);
+                if (duration) {
+                    video_total_frames = duration * YOUTUBE_STREAM_FPS;
+                    lv_slider_set_range(video_progress_bar, 0, duration);
+                    show_video_time(time_total_label, duration);
+                }
+                ui_manager_unlock();
+            }
+            const int64_t ready_us = esp_timer_get_time();
+            next_frame_us = ready_us;
+            video_start_us = ready_us - ((int64_t)(current_frame - youtube_clock_origin_frame) * frame_us);
+            if (is_paused) pause_started_us = ready_us;
+            audio_resume_fast_start = true;
+            buffering = false;
+            ESP_LOGI("display_perf", "YouTube stream buffer: frames=%u", queued);
+        }
+        if (is_paused) {
+            next_frame_us = 0;
+            vTaskDelay(1);
+            continue;
+        }
+        if (next_frame_us > now) {
+            vTaskDelay(1);
+            continue;
+        }
+
+        const youtube_packet_t *packet = youtube_stream_peek(stream, 0);
+        if (!packet) continue;
+        for (; audio_submitted <= current_frame + YOUTUBE_AUDIO_LEAD_FRAMES; ++audio_submitted) {
+            const youtube_packet_t *audio = youtube_stream_peek(stream, audio_submitted - current_frame);
+            if (!audio) break;
+            video_audio_stream_write(audio->pcm, sizeof(audio->pcm));
+        }
+        if (packet->jpeg_size) {
+            frame_data_t frame = {
+                .data = (uint8_t *)packet->jpeg,
+                .data_bytes = packet->jpeg_size,
+                .type = FRAME_TYPE_VIDEO,
+                .video_info = {.frame_format = FORMAT_MJEPG, .width = DISP_WIDTH, .height = DISP_HEIGHT},
+            };
+            video_cb(&frame, NULL);
+        } else {
+            ++current_frame;
+        }
+        youtube_stream_consume(stream);
+        if (next_frame_us == 0 || now - next_frame_us > frame_us) next_frame_us = now;
+        next_frame_us += frame_us;
+        vTaskDelay(1);
+    }
+    return ESP_OK;
+}
+
+static void youtube_play_task(void *arg)
+{
+    const char *id = arg;
+    esp_err_t err = ESP_ERR_NO_MEM;
+    is_playing = true;
+    current_frame = 0;
+    rendered_frame_count = 0;
+    displayed_frame_count = 0;
+    dropped_frame_count = 0;
+    decoded_frame_count = 0;
+    audio_drop_count = 0;
+    last_progress_update_ms = 0;
+    video_start_us = 0;
+    video_last_perf_report_us = esp_timer_get_time();
+
+    if (init_canvas_buffers()) {
+        for (unsigned i = 0; i < 300 && loop_playback && atomic_load(&youtube_worker_busy); ++i) vTaskDelay(1);
+        do {
+            unsigned start_s = atomic_exchange(&youtube_seek_request, UINT32_MAX);
+            if (start_s == UINT32_MAX) start_s = 0;
+            current_frame = start_s * YOUTUBE_STREAM_FPS;
+            youtube_clock_origin_frame = current_frame;
+            video_start_us = 0;
+            err = video_frame_pipeline_start();
+            youtube_stream_t *stream = NULL;
+            if (err == ESP_OK && loop_playback) {
+                audio_set_clock_callback(YOUTUBE_STREAM_AUDIO_RATE, 16, 1, NULL);
+                err = ESP_FAIL;
+                if (video_audio_enabled) {
+                    const bool high = atomic_load(&youtube_high_quality);
+                    ESP_LOGI("display_perf", "YouTube source: start=%us quality=%s", start_s, high ? "high" : "low");
+                    for (unsigned attempt = 0; attempt < 20 && loop_playback; ++attempt) {
+                        err = youtube_stream_start(id, start_s, high, &stream);
+                        if (err != ESP_ERR_INVALID_STATE) break;
+                        vTaskDelay(pdMS_TO_TICKS(150));
+                    }
+                    if (err == ESP_OK) err = youtube_play_frames(stream);
+                }
+            }
+
+            if (video_audio_enabled) {
+                video_audio_stream_stop();
+                audio_service_stop();
+            }
+            video_frame_pipeline_stop();
+            deinit_jpeg_decoder();
+            youtube_stream_stop(stream);
+        } while (loop_playback && !videoplayer_exiting && atomic_load(&youtube_seek_request) != UINT32_MAX);
+    }
+    ESP_LOGI("display_perf", "YouTube stream final: frames=%"PRIu32" displayed=%"PRIu32
+             " dropped=%"PRIu32" audio_drop=%"PRIu32" status=%s",
+             current_frame, displayed_frame_count, dropped_frame_count, audio_drop_count,
+             esp_err_to_name(err));
+    is_playing = false;
+    loop_playback = false;
+    while (!ui_manager_lock(100)) vTaskDelay(1);
+    youtube_show_buffering(false);
+    lv_obj_add_flag(canvas, LV_OBJ_FLAG_HIDDEN);
+    if (!videoplayer_exiting) {
+        lv_obj_add_flag(playback_container, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(list_container, LV_OBJ_FLAG_HIDDEN);
+        if (youtube_status) {
+            const char *message = "Connection interrupted. Tap to retry";
+            if (err == ESP_OK) message = "Tap a video to play";
+            if (err == ESP_ERR_NOT_SUPPORTED) message = current_frame ? "Không tua được nguồn video này"
+                                                                    : "YouTube source unavailable";
+            if (err == ESP_ERR_TIMEOUT) message = "Relay busy or timed out. Tap to retry";
+            if (err == ESP_ERR_NO_MEM) message = "Not enough memory for video";
+            lv_label_set_text(youtube_status, message);
+        }
+    }
+    ui_manager_unlock();
+    free_canvas_buffers();
+    play_task_handle = NULL;
+    vTaskDelete(NULL);
+}
+
+static void videoplayer_open_file(const char *path, const char *title,
+                                  uint32_t total_frames, uint32_t fps, bool streaming)
+{
+    if (is_playing || play_task_handle != NULL) {
         return;
     }
 
     char display_title[192];
-    format_video_title(display_title, sizeof(display_title), path);
-    lv_label_set_text(playback_title_label, display_title);
+    if (!title) {
+        format_video_title(display_title, sizeof(display_title), path);
+        title = display_title;
+    }
+    strlcpy(playing_title, title, sizeof(playing_title));
+    lv_label_set_text(playback_title_label, playing_title);
+    youtube_show_buffering(streaming);
+    youtube_playback = streaming;
+    atomic_store(&youtube_seek_request, UINT32_MAX);
+    youtube_slider_dragging = false;
+    if (streaming) {
+        lv_obj_remove_flag(youtube_quality_button, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(youtube_quality_label, atomic_load(&youtube_high_quality) ? "Nét" : "Tiết kiệm");
+    } else {
+        lv_obj_add_flag(youtube_quality_button, LV_OBJ_FLAG_HIDDEN);
+    }
 
     lv_obj_add_flag(list_container, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(canvas, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(playback_container, LV_OBJ_FLAG_HIDDEN);
 
     is_paused = false;
@@ -1289,26 +1613,30 @@ static void videoplayer_open_file(const char *path)
     }
     
     // Read AVI metadata
-    video_total_frames = 0;
-    video_fps = 30; // default fallback
-    get_avi_duration_info(path, &video_total_frames, &video_fps);
+    video_total_frames = total_frames;
+    video_fps = fps ? fps : 30;
     video_render_stride = video_fps > VIDEO_TARGET_FPS ? (video_fps + VIDEO_TARGET_FPS - 1) / VIDEO_TARGET_FPS : 1;
     ESP_LOGI(TAG, "Video metadata: frames=%"PRIu32" fps=%"PRIu32" render_stride=%"PRIu32,
              video_total_frames, video_fps, video_render_stride);
 
     if (ui_manager_lock(100)) {
         if (video_progress_bar) {
-            lv_bar_set_value(video_progress_bar, 0, LV_ANIM_OFF);
+            lv_slider_set_range(video_progress_bar, 0, streaming && fps && total_frames ? total_frames / fps : 100);
+            lv_slider_set_value(video_progress_bar, 0, LV_ANIM_OFF);
+            if (streaming) {
+                lv_obj_add_flag(video_progress_bar, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_set_style_bg_opa(video_progress_bar, LV_OPA_COVER, LV_PART_KNOB);
+            } else {
+                lv_obj_remove_flag(video_progress_bar, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_set_style_bg_opa(video_progress_bar, LV_OPA_TRANSP, LV_PART_KNOB);
+            }
         }
         if (time_elapsed_label) {
             lv_label_set_text(time_elapsed_label, "00:00");
         }
         if (time_total_label) {
             if (video_total_frames > 0 && video_fps > 0) {
-                uint32_t total_secs = video_total_frames / video_fps;
-                char time_buf[16];
-                snprintf(time_buf, sizeof(time_buf), "%02u:%02u", (unsigned int)(total_secs / 60), (unsigned int)(total_secs % 60));
-                lv_label_set_text(time_total_label, time_buf);
+                show_video_time(time_total_label, video_total_frames / video_fps);
             } else {
                 lv_label_set_text(time_total_label, "--:--");
             }
@@ -1324,7 +1652,8 @@ static void videoplayer_open_file(const char *path)
              (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
              (unsigned int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              (unsigned int)AVI_PLAY_TASK_STACK_SIZE);
-    BaseType_t task_ok = xTaskCreatePinnedToCore(avi_play_task, "avi_play_task",
+    BaseType_t task_ok = xTaskCreatePinnedToCore(streaming ? youtube_play_task : avi_play_task,
+                                                 streaming ? "youtube_play" : "avi_play_task",
                                                  AVI_PLAY_TASK_STACK_SIZE, playing_file_path,
                                                  VIDEO_MEDIA_PRIORITY, &play_task_handle,
                                                  VIDEO_MEDIA_CORE);
@@ -1336,6 +1665,7 @@ static void videoplayer_open_file(const char *path)
                  (unsigned int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         loop_playback = false;
         is_playing = false;
+        youtube_show_buffering(false);
         lv_label_set_text(playback_title_label, "Playback task failed");
     }
 }
@@ -1343,7 +1673,10 @@ static void videoplayer_open_file(const char *path)
 static void video_item_click_cb(lv_event_t *e)
 {
     const char *path = (const char *)lv_event_get_user_data(e);
-    videoplayer_open_file(path);
+    uint32_t frames = 0;
+    uint32_t fps = 30;
+    get_avi_duration_info(path, &frames, &fps);
+    videoplayer_open_file(path, NULL, frames, fps, false);
 }
 
 static void refresh_list(void)
@@ -1511,10 +1844,415 @@ static void video_sync_event_handler(void *arg, esp_event_base_t base, int32_t i
     }
 }
 
+typedef struct {
+    atomic_bool cancelled;
+    atomic_bool done;
+    atomic_bool search_ready;
+    atomic_uint thumbs_ready;
+    atomic_uint refs;
+    esp_err_t error;
+    unsigned count;
+    unsigned page;
+    unsigned base;
+    bool more;
+    char query[YOUTUBE_QUERY_MAX + 1];
+    youtube_result_t results[YOUTUBE_RESULTS_MAX];
+    uint8_t *thumb_pixels[YOUTUBE_RESULTS_MAX];
+} youtube_job_t;
+
+#define YOUTUBE_THUMB_WIDTH 120
+#define YOUTUBE_THUMB_HEIGHT 90
+#define YOUTUBE_THUMB_STRIDE (YOUTUBE_THUMB_WIDTH * 2)
+#define YOUTUBE_THUMB_PIXELS (YOUTUBE_THUMB_STRIDE * YOUTUBE_THUMB_HEIGHT)
+#define YOUTUBE_LIST_MAX (YOUTUBE_PAGE_MAX * YOUTUBE_RESULTS_MAX)
+
+static lv_obj_t *youtube_panel;
+static lv_obj_t *youtube_query;
+static lv_obj_t *youtube_keyboard;
+static lv_obj_t *youtube_rows;
+static lv_obj_t *youtube_search_spinner;
+static lv_obj_t *youtube_more_button;
+static lv_timer_t *youtube_timer;
+static youtube_job_t *youtube_job;
+static bool youtube_results_shown;
+static unsigned youtube_thumbs_shown;
+static char youtube_pending_query[YOUTUBE_QUERY_MAX + 1];
+static unsigned youtube_pending_page;
+static char youtube_active_query[YOUTUBE_QUERY_MAX + 1];
+static unsigned youtube_next_page;
+static unsigned youtube_result_count;
+static EXT_RAM_BSS_ATTR youtube_result_t youtube_results[YOUTUBE_LIST_MAX];
+static lv_obj_t *youtube_thumb_slots[YOUTUBE_LIST_MAX];
+static lv_image_dsc_t youtube_thumbs[YOUTUBE_LIST_MAX];
+
+static void youtube_job_release(youtube_job_t *job)
+{
+    if (atomic_fetch_sub(&job->refs, 1) == 1) {
+        for (unsigned i = 0; i < YOUTUBE_RESULTS_MAX; ++i) free(job->thumb_pixels[i]);
+        free(job);
+    }
+}
+
+static uint8_t *youtube_decode_thumb(uint8_t *jpeg, size_t size)
+{
+    jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
+    config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+    jpeg_dec_handle_t decoder = NULL;
+    if (jpeg_dec_open(&config, &decoder) != JPEG_ERR_OK) return NULL;
+
+    jpeg_dec_io_t io = {.inbuf = jpeg, .inbuf_len = size};
+    jpeg_dec_header_info_t info;
+    uint8_t *pixels = NULL;
+    int out_len = 0;
+    if (jpeg_dec_parse_header(decoder, &io, &info) == JPEG_ERR_OK &&
+        info.width == YOUTUBE_THUMB_WIDTH && info.height == YOUTUBE_THUMB_HEIGHT &&
+        jpeg_dec_get_outbuf_len(decoder, &out_len) == JPEG_ERR_OK &&
+        out_len == YOUTUBE_THUMB_PIXELS) {
+        pixels = heap_caps_aligned_alloc(16, YOUTUBE_THUMB_PIXELS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        io.outbuf = pixels;
+        if (pixels && jpeg_dec_process(decoder, &io) != JPEG_ERR_OK) {
+            free(pixels);
+            pixels = NULL;
+        }
+    }
+    jpeg_dec_close(decoder);
+    return pixels;
+}
+
+static void youtube_worker(void *arg)
+{
+    youtube_job_t *job = arg;
+    job->error = youtube_service_search(job->query, job->page, job->results, &job->count,
+                                        &job->more, &job->cancelled);
+    atomic_store(&job->search_ready, true);
+    if (job->error == ESP_OK && job->count && !atomic_load(&job->cancelled)) {
+        uint8_t *jpeg = heap_caps_malloc(YOUTUBE_THUMB_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        for (unsigned i = 0; jpeg && i < job->count && !atomic_load(&job->cancelled); ++i) {
+            size_t size;
+            if (youtube_service_thumbnail(job->results[i].id, jpeg, &size, &job->cancelled) == ESP_OK &&
+                !atomic_load(&job->cancelled)) {
+                job->thumb_pixels[i] = youtube_decode_thumb(jpeg, size);
+            }
+            atomic_store(&job->thumbs_ready, i + 1);
+        }
+        free(jpeg);
+    }
+    atomic_store(&youtube_worker_busy, false);
+    atomic_store(&job->done, true);
+    youtube_job_release(job);
+    vTaskDelete(NULL);
+}
+
+static void youtube_show_keyboard(bool visible)
+{
+    if (visible) {
+        lv_obj_add_flag(youtube_rows, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(youtube_keyboard, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(youtube_keyboard, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(youtube_rows, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void youtube_start(const char *query, unsigned page)
+{
+    youtube_show_keyboard(false);
+    if (play_task_handle) return;
+    if (youtube_job) {
+        if (youtube_results_shown) {
+            strlcpy(youtube_pending_query, query, sizeof(youtube_pending_query));
+            youtube_pending_page = page;
+            atomic_store(&youtube_job->cancelled, true);
+            lv_label_set_text(youtube_status, "");
+            youtube_set_loading(youtube_search_spinner, true);
+        }
+        return;
+    }
+    if (!youtube_service_configured()) {
+        lv_label_set_text(youtube_status, "Set up the HTTPS relay first");
+        return;
+    }
+    youtube_job_t *job = heap_caps_calloc(1, sizeof(*job), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!job) {
+        lv_label_set_text(youtube_status, "Not enough memory");
+        return;
+    }
+    atomic_init(&job->refs, 2);
+    atomic_init(&job->cancelled, false);
+    atomic_init(&job->done, false);
+    atomic_init(&job->search_ready, false);
+    atomic_init(&job->thumbs_ready, 0);
+    job->page = page;
+    strlcpy(job->query, query, sizeof(job->query));
+    if (atomic_exchange(&youtube_worker_busy, true)) {
+        free(job);
+        lv_label_set_text(youtube_status, "Previous request is stopping");
+        return;
+    }
+    youtube_job = job;
+    youtube_results_shown = false;
+    youtube_thumbs_shown = 0;
+    if (xTaskCreate(youtube_worker, "youtube", 6144, job, 3, NULL) != pdPASS) {
+        youtube_job = NULL;
+        atomic_store(&youtube_worker_busy, false);
+        free(job);
+        lv_label_set_text(youtube_status, "Could not start request");
+        return;
+    }
+    lv_label_set_text(youtube_status, "");
+    youtube_set_loading(youtube_search_spinner, true);
+}
+
+static void youtube_choose(lv_event_t *event)
+{
+    if ((youtube_job && !youtube_results_shown) || youtube_pending_query[0] || play_task_handle) return;
+    if (youtube_job) atomic_store(&youtube_job->cancelled, true);
+    const youtube_result_t *selected = lv_event_get_user_data(event);
+    videoplayer_open_file(selected->id, selected->title,
+                           selected->duration_s * YOUTUBE_STREAM_FPS, YOUTUBE_STREAM_FPS, true);
+}
+
+static void youtube_free_thumbs(void)
+{
+    for (unsigned i = 0; i < youtube_result_count; ++i) {
+        if (youtube_thumbs[i].data) {
+            lv_image_cache_drop(&youtube_thumbs[i]);
+            free((void *)youtube_thumbs[i].data);
+            youtube_thumbs[i].data = NULL;
+        }
+    }
+    youtube_result_count = 0;
+}
+
+static void youtube_load_more(lv_event_t *event)
+{
+    (void)event;
+    if (youtube_next_page && youtube_active_query[0]) {
+        youtube_start(youtube_active_query, youtube_next_page);
+    }
+}
+
+static void youtube_render_results(youtube_job_t *job)
+{
+    youtube_results_shown = true;
+    youtube_set_loading(youtube_search_spinner, false);
+    if (job->error != ESP_OK) {
+        ESP_LOGW(TAG, "YouTube search failed: %s", esp_err_to_name(job->error));
+        if (job->error == ESP_ERR_NOT_FOUND && job->page) {
+            lv_label_set_text(youtube_status, "Tìm lại để tải thêm kết quả");
+            if (youtube_more_button) lv_obj_add_flag(youtube_more_button, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_label_set_text(youtube_status, "Search failed. Check Wi-Fi and relay");
+        }
+        return;
+    }
+    int32_t scroll_y = job->page ? lv_obj_get_scroll_y(youtube_rows) : 0;
+    if (!job->page) {
+        lv_obj_clean(youtube_rows);
+        youtube_more_button = NULL;
+        youtube_free_thumbs();
+        strlcpy(youtube_active_query, job->query, sizeof(youtube_active_query));
+    } else if (youtube_more_button) {
+        lv_obj_delete(youtube_more_button);
+        youtube_more_button = NULL;
+    }
+    job->base = youtube_result_count;
+    for (unsigned item_index = 0; item_index < job->count && youtube_result_count < YOUTUBE_LIST_MAX; ++item_index) {
+        unsigned i = youtube_result_count++;
+        youtube_results[i] = job->results[item_index];
+        const youtube_result_t *item = &youtube_results[i];
+        lv_obj_t *button = lv_button_create(youtube_rows);
+        lv_obj_set_size(button, lv_pct(100), 104);
+        lv_obj_set_style_pad_all(button, 0, 0);
+        lv_obj_set_style_bg_color(button, lv_color_hex(0x17171A), 0);
+        lv_obj_set_style_bg_color(button, lv_color_hex(0x2D2D32), LV_STATE_PRESSED);
+        lv_obj_set_style_radius(button, 10, 0);
+        lv_obj_set_style_shadow_width(button, 0, 0);
+        lv_obj_add_event_cb(button, youtube_choose, LV_EVENT_CLICKED, &youtube_results[i]);
+
+        lv_obj_t *thumb = lv_obj_create(button);
+        lv_obj_set_size(thumb, YOUTUBE_THUMB_WIDTH, YOUTUBE_THUMB_HEIGHT);
+        lv_obj_align(thumb, LV_ALIGN_LEFT_MID, 7, 0);
+        lv_obj_set_style_pad_all(thumb, 0, 0);
+        lv_obj_set_style_border_width(thumb, 0, 0);
+        lv_obj_set_style_radius(thumb, 6, 0);
+        lv_obj_set_style_clip_corner(thumb, true, 0);
+        lv_obj_set_style_bg_color(thumb, lv_color_hex(0x29292E), 0);
+        lv_obj_remove_flag(thumb, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        youtube_thumb_slots[i] = lv_image_create(thumb);
+        lv_obj_center(youtube_thumb_slots[i]);
+        if (item->duration_s) {
+            lv_obj_t *duration = lv_label_create(thumb);
+            lv_obj_set_style_bg_color(duration, lv_color_black(), 0);
+            lv_obj_set_style_bg_opa(duration, LV_OPA_90, 0);
+            lv_obj_set_style_pad_hor(duration, 4, 0);
+            lv_obj_set_style_radius(duration, 3, 0);
+            lv_obj_set_style_text_color(duration, lv_color_white(), 0);
+            lv_obj_set_style_text_font(duration, &lv_font_montserrat_14, 0);
+            show_video_time(duration, item->duration_s);
+            lv_obj_align(duration, LV_ALIGN_BOTTOM_RIGHT, -3, -3);
+        }
+
+        lv_obj_t *label = lv_label_create(button);
+        lv_obj_set_size(label, 207, 48);
+        lv_obj_set_style_text_color(label, lv_color_white(), 0);
+        lv_obj_set_style_text_font(label, &ui_font_vietnamese_18, 0);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+        lv_label_set_text(label, item->title);
+        lv_obj_align(label, LV_ALIGN_TOP_LEFT, 138, 12);
+        if (item->channel[0]) {
+            lv_obj_t *channel = lv_label_create(button);
+            lv_obj_set_width(channel, 207);
+            lv_label_set_long_mode(channel, LV_LABEL_LONG_DOT);
+            lv_obj_set_style_text_font(channel, &ui_font_vietnamese_18, 0);
+            lv_obj_set_style_text_color(channel, lv_color_hex(0xA5A5AC), 0);
+            lv_label_set_text(channel, item->channel);
+            lv_obj_align(channel, LV_ALIGN_BOTTOM_LEFT, 138, -11);
+        }
+    }
+    youtube_next_page = 0;
+    if (job->more && job->page + 1 < YOUTUBE_PAGE_MAX && youtube_result_count < YOUTUBE_LIST_MAX) {
+        youtube_next_page = job->page + 1;
+        youtube_more_button = lv_button_create(youtube_rows);
+        lv_obj_set_size(youtube_more_button, lv_pct(100), 52);
+        lv_obj_set_style_bg_color(youtube_more_button, lv_color_hex(0x29292E), 0);
+        lv_obj_set_style_shadow_width(youtube_more_button, 0, 0);
+        lv_obj_add_event_cb(youtube_more_button, youtube_load_more, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *label = lv_label_create(youtube_more_button);
+        lv_obj_set_style_text_font(label, &ui_font_vietnamese_18, 0);
+        lv_label_set_text(label, "Tải thêm");
+        lv_obj_center(label);
+    }
+    lv_obj_update_layout(youtube_rows);
+    lv_obj_scroll_to_y(youtube_rows, scroll_y, LV_ANIM_OFF);
+    lv_label_set_text(youtube_status, youtube_result_count ? "" : "No videos found");
+}
+
+static void youtube_check_job(lv_timer_t *timer)
+{
+    (void)timer;
+    youtube_job_t *job = youtube_job;
+    if (!job) return;
+    session_manager_note_activity(SESSION_REASON_POWER_EVENT);
+    const bool done = atomic_load(&job->done);
+    if (!youtube_results_shown && atomic_load(&job->search_ready)) youtube_render_results(job);
+    const unsigned ready = atomic_load(&job->thumbs_ready);
+    while (youtube_thumbs_shown < ready) {
+        unsigned item_index = youtube_thumbs_shown++;
+        unsigned i = job->base + item_index;
+        if (i >= youtube_result_count || !job->thumb_pixels[item_index]) continue;
+        youtube_thumbs[i] = (lv_image_dsc_t){
+            .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
+                       .w = YOUTUBE_THUMB_WIDTH, .h = YOUTUBE_THUMB_HEIGHT, .stride = YOUTUBE_THUMB_STRIDE},
+            .data_size = YOUTUBE_THUMB_PIXELS,
+            .data = job->thumb_pixels[item_index],
+        };
+        job->thumb_pixels[item_index] = NULL;
+        lv_image_set_src(youtube_thumb_slots[i], &youtube_thumbs[i]);
+    }
+    if (done) {
+        youtube_job = NULL;
+        youtube_job_release(job);
+        if (youtube_pending_query[0]) {
+            youtube_set_loading(youtube_search_spinner, false);
+            youtube_start(youtube_pending_query, youtube_pending_page);
+            youtube_pending_query[0] = '\0';
+        }
+    }
+}
+
+static void youtube_search_event(lv_event_t *event)
+{
+    lv_event_code_t code = lv_event_get_code(event);
+    if (code == LV_EVENT_CANCEL) {
+        youtube_show_keyboard(false);
+    } else if (code == LV_EVENT_READY || code == LV_EVENT_CLICKED) {
+        const char *query = lv_textarea_get_text(youtube_query);
+        if (!query[0] || strlen(query) > YOUTUBE_QUERY_MAX) {
+            lv_label_set_text(youtube_status, "Enter a shorter search query");
+            return;
+        }
+        youtube_start(query, 0);
+    }
+}
+
+static void youtube_edit_event(lv_event_t *event)
+{
+    (void)event;
+    if (!youtube_job || youtube_results_shown) youtube_show_keyboard(true);
+}
+
+static void youtube_create_panel(void)
+{
+    youtube_panel = lv_obj_create(list_container);
+    lv_obj_set_size(youtube_panel, 410, 502);
+    lv_obj_set_style_bg_color(youtube_panel, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(youtube_panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(youtube_panel, 0, 0);
+    lv_obj_set_style_border_width(youtube_panel, 0, 0);
+    lv_obj_set_style_pad_all(youtube_panel, 0, 0);
+    lv_obj_clear_flag(youtube_panel, LV_OBJ_FLAG_SCROLLABLE);
+    ui_manager_create_back_button(youtube_panel, list_back_click_cb, NULL);
+
+    lv_obj_t *title = lv_label_create(youtube_panel);
+    lv_label_set_text(title, "YouTube");
+    lv_obj_set_style_text_font(title, &ui_font_Title, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 18);
+
+    youtube_query = lv_textarea_create(youtube_panel);
+    lv_textarea_set_one_line(youtube_query, true);
+    lv_textarea_set_max_length(youtube_query, YOUTUBE_QUERY_MAX);
+    lv_textarea_set_placeholder_text(youtube_query, "Search videos");
+    lv_obj_set_size(youtube_query, 302, 50);
+    lv_obj_align(youtube_query, LV_ALIGN_TOP_LEFT, 22, 65);
+    lv_obj_add_event_cb(youtube_query, youtube_edit_event, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *search = lv_button_create(youtube_panel);
+    lv_obj_set_size(search, 56, 50);
+    lv_obj_align(search, LV_ALIGN_TOP_RIGHT, -22, 65);
+    lv_obj_add_event_cb(search, youtube_search_event, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *icon = lv_label_create(search);
+    lv_label_set_text(icon, "Find");
+    lv_obj_center(icon);
+
+    youtube_status = lv_label_create(youtube_panel);
+    lv_obj_set_width(youtube_status, 366);
+    lv_obj_set_style_text_align(youtube_status, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(youtube_status, LV_ALIGN_TOP_MID, 0, 126);
+
+    youtube_rows = lv_obj_create(youtube_panel);
+    lv_obj_set_size(youtube_rows, 366, 320);
+    lv_obj_align(youtube_rows, LV_ALIGN_BOTTOM_MID, 0, -25);
+    lv_obj_set_flex_flow(youtube_rows, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(youtube_rows, 4, 0);
+    lv_obj_set_style_bg_opa(youtube_rows, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(youtube_rows, 0, 0);
+    lv_obj_set_scroll_dir(youtube_rows, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(youtube_rows, LV_SCROLLBAR_MODE_OFF);
+
+    youtube_search_spinner = youtube_loading_arc(youtube_panel);
+    lv_obj_align(youtube_search_spinner, LV_ALIGN_CENTER, 0, 24);
+
+    youtube_keyboard = lv_keyboard_create(youtube_panel);
+    lv_obj_set_size(youtube_keyboard, 366, 208);
+    lv_obj_align(youtube_keyboard, LV_ALIGN_BOTTOM_MID, 0, -25);
+    lv_keyboard_set_textarea(youtube_keyboard, youtube_query);
+    lv_obj_add_event_cb(youtube_keyboard, youtube_search_event, LV_EVENT_READY, NULL);
+    lv_obj_add_event_cb(youtube_keyboard, youtube_search_event, LV_EVENT_CANCEL, NULL);
+    youtube_show_keyboard(false);
+}
+
 static esp_err_t videoplayer_init(void)
 {
+    static bool initialized;
+    if (initialized) return ESP_OK;
     if (!ui_manager_lock(1000)) return ESP_ERR_TIMEOUT;
 
+    esp_err_t err = event_bus_subscribe(EVENT_MEDIA_SYNC, video_sync_event_handler, NULL);
+    if (err != ESP_OK) {
+        ui_manager_unlock();
+        return err;
+    }
     screen = ui_manager_create_screen();
     lv_obj_set_style_bg_color(screen, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
@@ -1585,6 +2323,9 @@ static esp_err_t videoplayer_init(void)
     lv_obj_align(canvas, LV_ALIGN_CENTER, 0, -50);
     lv_obj_remove_flag(canvas, LV_OBJ_FLAG_CLICKABLE);
 
+    youtube_spinner = youtube_loading_arc(playback_container);
+    lv_obj_align_to(youtube_spinner, canvas, LV_ALIGN_CENTER, 0, 0);
+
     // Video name title label below canvas
     playback_title_label = lv_label_create(playback_container);
     lv_label_set_text(playback_title_label, "Playing...");
@@ -1619,15 +2360,29 @@ static esp_err_t videoplayer_init(void)
     lv_obj_align(time_total_label, LV_ALIGN_RIGHT_MID, 0, 0);
 
     // Progress bar
-    video_progress_bar = lv_bar_create(progress_container);
-    lv_obj_set_size(video_progress_bar, VIDEOPLAYER_CONTAINER_WIDTH - 110, 6);
+    video_progress_bar = lv_slider_create(progress_container);
+    lv_obj_set_size(video_progress_bar, VIDEOPLAYER_CONTAINER_WIDTH - 148, 7);
     lv_obj_align(video_progress_bar, LV_ALIGN_CENTER, 0, 0);
     lv_obj_set_style_bg_color(video_progress_bar, lv_color_hex(0x2C2C2E), 0);
     lv_obj_set_style_bg_opa(video_progress_bar, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(video_progress_bar, 3, 0);
     lv_obj_set_style_bg_color(video_progress_bar, lv_color_hex(0x00C7BE), LV_PART_INDICATOR);
-    lv_bar_set_range(video_progress_bar, 0, 100);
-    lv_bar_set_value(video_progress_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(video_progress_bar, lv_color_white(), LV_PART_KNOB);
+    lv_obj_set_ext_click_area(video_progress_bar, 14);
+    lv_obj_add_event_cb(video_progress_bar, youtube_slider_event, LV_EVENT_ALL, NULL);
+    lv_slider_set_range(video_progress_bar, 0, 100);
+    lv_slider_set_value(video_progress_bar, 0, LV_ANIM_OFF);
+
+    youtube_quality_button = lv_button_create(playback_container);
+    lv_obj_set_size(youtube_quality_button, 101, 44);
+    lv_obj_align(youtube_quality_button, LV_ALIGN_TOP_RIGHT, -22, 8);
+    lv_obj_set_style_bg_color(youtube_quality_button, lv_color_hex(0x27272C), 0);
+    lv_obj_set_style_shadow_width(youtube_quality_button, 0, 0);
+    lv_obj_add_event_cb(youtube_quality_button, youtube_quality_event, LV_EVENT_CLICKED, NULL);
+    youtube_quality_label = lv_label_create(youtube_quality_button);
+    lv_obj_set_style_text_font(youtube_quality_label, &ui_font_vietnamese_18, 0);
+    lv_obj_center(youtube_quality_label);
+    lv_obj_add_flag(youtube_quality_button, LV_OBJ_FLAG_HIDDEN);
 
     // Control bar container
     lv_obj_t *control_bar = lv_obj_create(playback_container);
@@ -1735,7 +2490,8 @@ static esp_err_t videoplayer_init(void)
     lv_obj_center(volume_osd_label);
 
     ui_manager_unlock();
-    return event_bus_subscribe(EVENT_MEDIA_SYNC, video_sync_event_handler, NULL);
+    initialized = true;
+    return ESP_OK;
 }
 
 static esp_err_t videoplayer_enter(void *param)
@@ -1785,6 +2541,64 @@ static esp_err_t videoplayer_exit(void)
         ESP_LOGW(TAG, "Video task did not exit before app leave");
     }
     return ESP_OK;
+}
+
+static esp_err_t youtube_enter(void *param)
+{
+    (void)param;
+    if (!ui_manager_lock(1000)) return ESP_ERR_TIMEOUT;
+    youtube_create_panel();
+    lv_label_set_text(youtube_status, youtube_service_configured()
+                        ? "Enter a search query" : "Set up the HTTPS relay first");
+    lv_obj_add_flag(playback_container, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(list_container, LV_OBJ_FLAG_HIDDEN);
+    youtube_timer = lv_timer_create(youtube_check_job, 250, NULL);
+    esp_err_t err = youtube_timer ? screen_manager_show(screen) : ESP_ERR_NO_MEM;
+    if (err != ESP_OK) {
+        if (youtube_timer) lv_timer_delete(youtube_timer);
+        youtube_timer = NULL;
+        lv_obj_delete(youtube_panel);
+        youtube_panel = NULL;
+    }
+    videoplayer_exiting = false;
+    ui_manager_unlock();
+    return err;
+}
+
+static esp_err_t youtube_exit(void)
+{
+    if (!ui_manager_lock(1000)) return ESP_ERR_TIMEOUT;
+    videoplayer_request_stop(true);
+    lv_timer_delete(youtube_timer);
+    youtube_timer = NULL;
+    lv_obj_delete(youtube_panel);
+    youtube_free_thumbs();
+    youtube_panel = NULL;
+    youtube_job_t *job = youtube_job;
+    youtube_job = NULL;
+    youtube_pending_query[0] = '\0';
+    youtube_active_query[0] = '\0';
+    youtube_more_button = NULL;
+    youtube_next_page = 0;
+    if (job) atomic_store(&job->cancelled, true);
+    ui_manager_unlock();
+    if (job) {
+        for (unsigned i = 0; i < 20 && !atomic_load(&job->done); ++i) vTaskDelay(1);
+        youtube_job_release(job);
+    }
+    return videoplayer_exit();
+}
+
+const app_t *youtube_app_descriptor(void)
+{
+    static const app_t app = {
+        .id = APP_ID_YOUTUBE,
+        .name = "YouTube",
+        .init = videoplayer_init,
+        .enter = youtube_enter,
+        .exit = youtube_exit,
+    };
+    return &app;
 }
 
 const app_t *videoplayer_app_descriptor(void)

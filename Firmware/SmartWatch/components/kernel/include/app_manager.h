@@ -14,6 +14,7 @@ typedef enum {
     APP_ID_CAMERA,
     APP_ID_STEPS,
     APP_ID_RECORDER,
+    APP_ID_YOUTUBE,
     APP_ID_MAX
 } app_id_t;
 

@@ -7,7 +7,7 @@
   "idf.openOcdConfigs": [
     "board/esp32s3-builtin.cfg"
   ],
-  "idf.port": "/dev/ttyACM0",
+  "idf.port": "COM3",
   "idf.currentSetup": "C:\\esp\\v6.0.2\\esp-idf",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32s3"
@@ -19,6 +19,7 @@
     "--compile-commands-dir=d:\\work\\Git\\SmartWatch_ESP32_S3\\Firmware\\SmartWatch\\build"
   ],
   "idf.flashType": "UART",
+  "idf.partitionToUse": "app",
   "idf.flashBaudRate": "2000000",
   "idf.portWin": "COM3"
 }

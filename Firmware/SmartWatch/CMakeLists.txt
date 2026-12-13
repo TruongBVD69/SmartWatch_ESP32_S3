@@ -31,5 +31,7 @@ target_compile_definitions(${lvgl_lib} PRIVATE
     "LV_MEM_POOL_INCLUDE=\"lvgl_psram.h\""
     "LV_MEM_POOL_ALLOC=smartwatch_lvgl_psram_alloc"
 )
+# Optimize the shared renderer without changing the rest of the firmware's build mode.
+target_compile_options(${lvgl_lib} PRIVATE -O2)
 
 spiffs_create_partition_image(assets assets/assets FLASH_IN_PROJECT)

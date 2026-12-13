@@ -31,6 +31,24 @@ typedef struct {
     int max_transfer_sz;    /*!< Maximum transfer size, in bytes. */
 } bsp_display_config_t;
 
+typedef struct {
+    uint32_t prepare_us;
+    uint32_t wait_us;
+    uint32_t submit_us;
+    uint32_t strips;
+    uint32_t bitmap_pixels;
+    uint32_t bitmap_background_pixels;
+} bsp_display_transfer_stats_t;
+
+/* Cumulative counters, read with the LVGL lock held. */
+bsp_display_transfer_stats_t bsp_display_get_transfer_stats(void);
+
+/* Borrow pixels for partial flushes inside this region. Rows outside the
+ * bitmap's inclusive Y range are black. Pass NULL pixels to clear. */
+bool bsp_display_set_bitmap_source(int32_t x, int32_t y, uint32_t width, uint32_t height,
+                                   int32_t bitmap_y1, int32_t bitmap_y2,
+                                   const uint8_t *pixels, uint32_t stride);
+
 /**
  * @brief Create new display panel
  *

@@ -21,3 +21,15 @@ config SMARTWATCH_MEDIA_CHANNEL
     default "stable"
 
 endmenu
+
+menu "SmartWatch YouTube relay"
+
+config SMARTWATCH_YOUTUBE_RELAY_URL
+    string "YouTube relay HTTPS base URL"
+    default ""
+
+config SMARTWATCH_YOUTUBE_RELAY_TOKEN
+    string "Private relay bearer token"
+    default ""
+
+endmenu

@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_io_additions.h"
@@ -8,9 +9,11 @@
 #include "esp_vfs_fat.h"
 #include "esp_spiffs.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "esp_lcd_co5300.h"
@@ -31,6 +34,7 @@ sdmmc_card_t *bsp_sdcard = NULL; // Global uSD card handler
 static esp_lcd_touch_handle_t tp = NULL;
 static esp_lcd_panel_handle_t panel_handle = NULL; // LCD panel handle
 static esp_lcd_panel_io_handle_t io_handle = NULL;
+static bsp_display_transfer_stats_t lcd_transfer_stats;
 uint8_t brightness;
 static i2s_chan_handle_t i2s_tx_chan = NULL;
 static i2s_chan_handle_t i2s_rx_chan = NULL;
@@ -590,6 +594,204 @@ static void bsp_lvgl_rounder_cb(lv_disp_drv_t *disp_drv, lv_area_t *area)
     area->y2 = ((y2 >> 1) << 1) + 1;
 }
 #endif
+
+bsp_display_transfer_stats_t bsp_display_get_transfer_stats(void)
+{
+    return lcd_transfer_stats;
+}
+
+#if LVGL_VERSION_MAJOR >= 9
+static struct {
+    uint8_t *strip[2];
+    size_t strip_bytes;
+    SemaphoreHandle_t done;
+    unsigned next;
+    bool in_flight;
+} lcd_dma;
+
+static struct {
+    lv_area_t area;
+    int32_t bitmap_y1;
+    int32_t bitmap_y2;
+    const uint8_t *pixels;
+    uint32_t stride;
+} lcd_bitmap_source;
+
+bool bsp_display_set_bitmap_source(int32_t x, int32_t y, uint32_t width, uint32_t height,
+                                   int32_t bitmap_y1, int32_t bitmap_y2,
+                                   const uint8_t *pixels, uint32_t stride)
+{
+    if (pixels == NULL || lcd_dma.strip_bytes == 0) {
+        lcd_bitmap_source.pixels = NULL;
+        return false;
+    }
+    lv_area_set(&lcd_bitmap_source.area, x, y, x + (int32_t)width - 1, y + (int32_t)height - 1);
+    lcd_bitmap_source.bitmap_y1 = bitmap_y1;
+    lcd_bitmap_source.bitmap_y2 = bitmap_y2;
+    lcd_bitmap_source.pixels = pixels;
+    lcd_bitmap_source.stride = stride;
+    return true;
+}
+
+static bool lcd_color_done_cb(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *event, void *ctx)
+{
+    (void)io;
+    (void)event;
+    BaseType_t wake = pdFALSE;
+    xSemaphoreGiveFromISR((SemaphoreHandle_t)ctx, &wake);
+    return wake == pdTRUE;
+}
+
+// Merge the copy and byte swap so RGB565 pixels only pass through SRAM once.
+static void __attribute__((optimize("O2"))) lcd_copy_rgb565(uint8_t *dst, const uint8_t *src, size_t bytes)
+{
+    if ((((uintptr_t)dst | (uintptr_t)src | bytes) & 3U) == 0) {
+        dst = __builtin_assume_aligned(dst, 4);
+        src = __builtin_assume_aligned(src, 4);
+        for (size_t offset = 0; offset < bytes; offset += sizeof(uint32_t)) {
+            uint32_t pair;
+            memcpy(&pair, src + offset, sizeof(pair));
+            pair = ((pair & 0x00ff00ffU) << 8) | ((pair & 0xff00ff00U) >> 8);
+            memcpy(dst + offset, &pair, sizeof(pair));
+        }
+    } else {
+        memcpy(dst, src, bytes);
+        lv_draw_sw_rgb565_swap(dst, (uint32_t)(bytes / sizeof(uint16_t)));
+    }
+}
+
+static void lcd_flush_with_staging(lv_display_t *disp, const lv_area_t *area, uint8_t *pixels)
+{
+    const uint32_t width = (uint32_t)lv_area_get_width(area);
+    const size_t row_bytes = width * sizeof(uint16_t);
+    const lv_area_t *cached_area = &lcd_bitmap_source.area;
+    const bool from_bitmap = lcd_bitmap_source.pixels != NULL &&
+                             area->x1 >= cached_area->x1 && area->y1 >= cached_area->y1 &&
+                             area->x2 <= cached_area->x2 && area->y2 <= cached_area->y2;
+    const size_t src_stride = from_bitmap ? lcd_bitmap_source.stride
+                                          : lv_display_get_buf_active(disp)->header.stride;
+    // The LVGL rounder aligns the original area. Preserve that alignment when
+    // splitting it again, including for areas narrower than the panel.
+    const int32_t max_rows = (int32_t)(lcd_dma.strip_bytes / row_bytes) & ~1;
+
+    for (int32_t y = area->y1; y <= area->y2;) {
+        const int32_t remaining = area->y2 - y + 1;
+        const int32_t rows = remaining < max_rows ? remaining : max_rows;
+        uint8_t *dst = lcd_dma.strip[lcd_dma.next];
+
+        // Fill the free buffer while GDMA reads the other one. CASET/RASET for
+        // this strip must wait until the previous color transfer is complete.
+        int64_t start_us = esp_timer_get_time();
+        int32_t image_rows = rows;
+        int32_t image_y = y;
+        size_t source_x = 0;
+        const uint8_t *source = pixels;
+        int32_t source_y = area->y1;
+        if (from_bitmap) {
+            image_y = LV_MIN(y + rows, LV_MAX(y, lcd_bitmap_source.bitmap_y1));
+            const int32_t end = LV_MIN(y + rows, lcd_bitmap_source.bitmap_y2 + 1);
+            image_rows = LV_MAX(0, end - image_y);
+            const int32_t top_rows = image_y - y;
+            memset(dst, 0, top_rows * row_bytes);
+            memset(dst + (top_rows + image_rows) * row_bytes, 0, (rows - top_rows - image_rows) * row_bytes);
+            source = lcd_bitmap_source.pixels;
+            source_y = lcd_bitmap_source.bitmap_y1;
+            source_x = (area->x1 - cached_area->x1) * sizeof(uint16_t);
+        }
+        if (image_rows > 0) {
+            uint8_t *image_dst = dst + (image_y - y) * row_bytes;
+            source += (image_y - source_y) * src_stride + source_x;
+            if (src_stride == row_bytes) {
+                lcd_copy_rgb565(image_dst, source, row_bytes * image_rows);
+            } else {
+                for (int32_t row = 0; row < image_rows; ++row) {
+                    lcd_copy_rgb565(image_dst + row * row_bytes, source + row * src_stride, row_bytes);
+                }
+            }
+        }
+        lcd_transfer_stats.prepare_us += (uint32_t)(esp_timer_get_time() - start_us);
+
+        if (lcd_dma.in_flight) {
+            start_us = esp_timer_get_time();
+            const BaseType_t finished = xSemaphoreTake(lcd_dma.done, pdMS_TO_TICKS(100));
+            lcd_transfer_stats.wait_us += (uint32_t)(esp_timer_get_time() - start_us);
+            if (finished != pdTRUE) {
+                // Keep the busy buffer reserved until the callback arrives.
+                ESP_LOGE(TAG, "LCD color transfer timed out");
+                break;
+            }
+            lcd_dma.in_flight = false;
+        }
+
+        start_us = esp_timer_get_time();
+        const esp_err_t err = esp_lcd_panel_draw_bitmap(panel_handle, area->x1, y,
+                                                        area->x2 + 1, y + rows, dst);
+        lcd_transfer_stats.submit_us += (uint32_t)(esp_timer_get_time() - start_us);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "LCD strip submission failed: %s", esp_err_to_name(err));
+            break;
+        }
+        lcd_transfer_stats.strips++;
+        if (from_bitmap) {
+            lcd_transfer_stats.bitmap_pixels += width * (uint32_t)image_rows;
+            lcd_transfer_stats.bitmap_background_pixels += width * (uint32_t)(rows - image_rows);
+        }
+        lcd_dma.in_flight = true;
+        lcd_dma.next ^= 1;
+        y += rows;
+    }
+
+    // DMA only owns the internal strip. LVGL may reuse its PSRAM draw buffer.
+    lv_display_flush_ready(disp);
+}
+
+static bool lcd_enable_staging(lv_display_t *disp, size_t strip_bytes)
+{
+    if (strip_bytes < 2 * BSP_LCD_H_RES * sizeof(uint16_t)) {
+        return false;
+    }
+    const uint32_t caps = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    lcd_dma.strip[0] = heap_caps_aligned_alloc(32, strip_bytes, caps);
+    lcd_dma.strip[1] = heap_caps_aligned_alloc(32, strip_bytes, caps);
+    lcd_dma.done = xSemaphoreCreateBinary();
+    const esp_lcd_panel_io_callbacks_t callbacks = {
+        .on_color_trans_done = lcd_color_done_cb,
+    };
+    if (lcd_dma.strip[0] && lcd_dma.strip[1] && lcd_dma.done &&
+        esp_lcd_panel_io_register_event_callbacks(io_handle, &callbacks, lcd_dma.done) == ESP_OK) {
+        lcd_dma.strip_bytes = strip_bytes;
+        lv_display_set_flush_cb(disp, lcd_flush_with_staging);
+        ESP_LOGI(TAG, "LCD DMA pipeline: 2 internal strips of %u bytes", (unsigned int)strip_bytes);
+        return true;
+    }
+
+    heap_caps_free(lcd_dma.strip[0]);
+    heap_caps_free(lcd_dma.strip[1]);
+    if (lcd_dma.done != NULL) {
+        vSemaphoreDelete(lcd_dma.done);
+    }
+    lcd_dma.strip[0] = NULL;
+    lcd_dma.strip[1] = NULL;
+    lcd_dma.done = NULL;
+    return false;
+}
+#else
+bool bsp_display_set_bitmap_source(int32_t x, int32_t y, uint32_t width, uint32_t height,
+                                   int32_t bitmap_y1, int32_t bitmap_y2,
+                                   const uint8_t *pixels, uint32_t stride)
+{
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+    (void)bitmap_y1;
+    (void)bitmap_y2;
+    (void)pixels;
+    (void)stride;
+    return false;
+}
+#endif
+
 esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_handle_t *ret_panel, esp_lcd_panel_io_handle_t *ret_io)
 {
     esp_err_t ret = ESP_OK;
@@ -605,8 +807,12 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
     ESP_ERROR_CHECK(spi_bus_initialize(BSP_LCD_SPI_NUM, &buscfg, SPI_DMA_CH_AUTO));
 
     esp_lcd_panel_io_spi_config_t io_config = CO5300_PANEL_IO_QSPI_CONFIG(BSP_LCD_CS, NULL, NULL);
-    io_config.pclk_hz = 20 * 1000 * 1000;
-    io_config.flags.psram_dma_direct = 1;
+    io_config.pclk_hz = CONFIG_BSP_LCD_QSPI_CLOCK_MHZ * 1000 * 1000;
+    // Stage PSRAM pixels in internal DMA RAM and bound the number of queued copies.
+    io_config.flags.psram_dma_direct = 0;
+    io_config.trans_queue_depth = 2;
+    ESP_LOGI(TAG, "LCD QSPI clock request: %d MHz", CONFIG_BSP_LCD_QSPI_CLOCK_MHZ);
+    ESP_LOGI(TAG, "LCD DMA: internal staging, queue depth=%u", (unsigned int)io_config.trans_queue_depth);
 
     co5300_vendor_config_t vendor_config = {
         .init_cmds = lcd_init_cmds,
@@ -716,20 +922,28 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
 #endif
         }};
 
+    // Install the DMA callback before the LVGL task can issue its first flush.
+    lvgl_port_lock(0);
     lv_display_t *disp = lvgl_port_add_disp(&disp_cfg);
     if (!disp)
     {
+        lvgl_port_unlock();
         return NULL;
     }
 
 #if LVGL_VERSION_MAJOR >= 9
     lv_display_add_event_cb(disp, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
+    if (lv_display_get_render_mode(disp) == LV_DISPLAY_RENDER_MODE_PARTIAL &&
+        !lcd_enable_staging(disp, disp_config.max_transfer_sz)) {
+        ESP_LOGW(TAG, "LCD DMA pipeline unavailable, using standard SPI staging");
+    }
 #else
     lv_disp_t *disp_v8 = (lv_disp_t *)disp;
     if (disp_v8 && disp_v8->driver) {
         disp_v8->driver->rounder_cb = bsp_lvgl_rounder_cb;
     }
 #endif
+    lvgl_port_unlock();
 
     return disp;
 }

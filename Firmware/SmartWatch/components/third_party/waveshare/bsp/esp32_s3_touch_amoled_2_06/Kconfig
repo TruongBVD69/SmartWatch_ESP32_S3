@@ -67,6 +67,13 @@ menu "Board Support Package"
 
     endmenu
     menu "Display"
+        config BSP_LCD_QSPI_CLOCK_MHZ
+            int "LCD QSPI clock (MHz)"
+            default 20
+            range 20 80
+            help
+                Clock requested for the CO5300 panel host interface.
+
         config BSP_LCD_RGB_BOUNCE_BUFFER_HEIGHT
             int "RGB Bounce buffer height"
             default 20

@@ -39,6 +39,29 @@ The real display has rounded/clipped corners. Pixels exist across the nominal
 - Check new screens on the physical watch; the desktop/LVGL canvas does not show
   the physical corner clipping.
 
+The CO5300 QSPI clock is configurable through `CONFIG_BSP_LCD_QSPI_CLOCK_MHZ`.
+The project defaults to 80 MHz for Launcher scroll testing. Verify panel output
+on the watch. Use 40 MHz with internal DMA staging for comparison or recovery.
+At 40 MHz, direct SPI DMA from PSRAM produced TX underflow during LCD startup
+on the watch. Keep LVGL draw buffers in PSRAM and use the SPI driver's internal
+DMA staging buffers, with the LCD transaction queue limited to two entries.
+The partial RGB565 flush prepares the next strip in a second internal DMA
+buffer while SPI transmits the previous one. Keep both strip buffers in
+internal RAM and wait for completion before reusing a buffer.
+CO5300 write windows must start on even coordinates and span an even number
+of pixels in each dimension. Keep strip heights even after subdividing an
+LVGL flush area, including for narrow Settings and Launcher updates.
+Opaque Launcher and Settings cache strips can bypass composition when no
+overlay or pressed row needs to be drawn. Copy their PSRAM rows into the
+existing internal DMA strips. Use `bitmap_px_avg` to verify the fast path.
+It also fills exposed black rows within those viewports in DMA staging.
+`cached_bg_px_avg` counts those rows separately from cached image pixels.
+Launcher and Settings lists stop at their content boundaries and keep scroll
+momentum within those boundaries.
+Target approximately 60 FPS for interactive scrolling and animation across
+screens. Use the shared `Display perf` log to compare frame submission cadence
+and pixel workload on the watch.
+
 ## Product decisions that must not regress
 
 - Do not add app navigation history. `app_manager_back()` intentionally maps an
@@ -50,6 +73,18 @@ The real display has rounded/clipped corners. Pixels exist across the nominal
   BLE may only be changed by an explicit user setting or genuine service recovery.
 - Media apps check their online manifest when entered and rescan/refresh the local
   list after synchronization completes or fails.
+- YouTube searches on demand through a private HTTPS relay. Stream 320 x 200
+  MJPEG at 20 FPS with 16 kHz mono PCM into a bounded PSRAM buffer and use the
+  Video Player decode and audio pipeline. YouTube playback does not use microSD.
+  Search results append in pages in relay order. Support on-demand videos up to
+  12 hours and show hours in the playback time when needed.
+  YouTube seeking opens a new stream at the selected time. Keep both the default
+  and sharper playback profiles bounded and leave local AVI playback usable.
+  On an interrupted HTTPS stream, preserve queued packets and reconnect at the
+  last fully received media position, skipping the sub-second packet overlap.
+  Keep the PCM timeline continuous when the relay omits JPEG frames to fit the
+  streaming bandwidth budget.
+  Keep the YouTube Data API key on the relay.
 - Never disable HTTPS certificate or hostname verification to make networking
   appear to work.
 - Preserve unrelated changes in the working tree. This project is commonly dirty
@@ -161,6 +196,8 @@ internal/DMA RAM for hardware and networking.
   - Visualizer work must not starve I2S or the UI.
   - Back and the bottom control row must respect the AMOLED safe area above.
 - Video:
+  - Reserve its audio worker before opening the I2S ring and keep the PCM
+    stream backing storage explicitly in PSRAM.
   - Display names come from the manifest `title` field and are stored as UTF-8 in
     `/sdcard/video/.titles.tsv`; use the ASCII `file_name` only as the storage key.
   - Both the video list and playback title must use `ui_font_vietnamese_18`.

@@ -11,4 +11,5 @@ idf_component_register(
         "platform_storage.c"
     INCLUDE_DIRS "include"
     REQUIRES smartwatch_board esp_hw_support
+    PRIV_REQUIRES fatfs
 )

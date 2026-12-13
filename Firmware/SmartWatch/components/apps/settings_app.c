@@ -18,6 +18,7 @@
 #include "esp_partition.h"
 #include "esp_spiffs.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "screen_manager.h"
 #include "service_manager.h"
 #include "session_manager.h"
@@ -35,19 +36,22 @@
 #include "weather_service.h"
 #include "esp_event.h"
 #include "event_bus.h"
+#include "src/misc/cache/instance/lv_image_cache.h"
 
 #define SETTINGS_SCREEN_WIDTH 410
 #define SETTINGS_SCREEN_HEIGHT 502
-#define SETTINGS_SIDE_PADDING 14
+#define SETTINGS_SIDE_PADDING 22
 #define SETTINGS_TOP_PADDING 62
-#define SETTINGS_BOTTOM_PADDING 16
+#define SETTINGS_BOTTOM_PADDING 26
 #define SETTINGS_CONTAINER_WIDTH (SETTINGS_SCREEN_WIDTH - (SETTINGS_SIDE_PADDING * 2))
 #define SETTINGS_CONTAINER_HEIGHT \
     (SETTINGS_SCREEN_HEIGHT - SETTINGS_TOP_PADDING - SETTINGS_BOTTOM_PADDING)
 #define SETTINGS_ITEM_HEIGHT 76
+#define SETTINGS_ITEM_GAP 10
 #define SETTINGS_ITEM_RADIUS 20
 #define SETTINGS_ICON_SIZE 38
 #define SETTINGS_PAGE_ANIM_MS 180
+#define SETTINGS_CACHE_IDLE_MS 300
 #define SETTINGS_DEVICE_NAME "SmartWatch"
 #define SETTINGS_HARDWARE_VERSION "ESP32-S3-Touch-AMOLED-2.06"
 #define SETTINGS_TEXT_WIDTH 228
@@ -145,6 +149,12 @@ static lv_obj_t *title_label;
 static lv_obj_t *back_button;
 static lv_obj_t *back_label;
 static lv_obj_t *settings_container;
+static lv_draw_buf_t settings_list_bitmap;
+static lv_obj_t *settings_list_image;
+static lv_obj_t *settings_cached_list;
+static bool settings_scroll_pending;
+static lv_timer_t *settings_cache_timer;
+static bool settings_active;
 
 // OSD notification
 static lv_obj_t *osd_bg = NULL;
@@ -332,7 +342,7 @@ static void settings_style_container(void)
     lv_obj_set_scroll_dir(settings_container, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(settings_container, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_flag(settings_container, LV_OBJ_FLAG_SCROLL_MOMENTUM);
-    lv_obj_add_flag(settings_container, LV_OBJ_FLAG_SCROLL_ELASTIC);
+    lv_obj_remove_flag(settings_container, LV_OBJ_FLAG_SCROLL_ELASTIC);
     lv_obj_remove_flag(settings_container, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
 }
 
@@ -356,9 +366,31 @@ static void settings_clear(void)
     if (settings_container == NULL) {
         return;
     }
+    if (settings_cache_timer != NULL) {
+        lv_timer_delete(settings_cache_timer);
+        settings_cache_timer = NULL;
+    }
+    settings_list_image = NULL;
+    settings_cached_list = NULL;
+    settings_scroll_pending = false;
     // Reuse a single screen and rebuild only the scrollable content area.
     lv_obj_clean(settings_container);
+    if (settings_list_bitmap.data != NULL) {
+        lv_image_cache_drop(&settings_list_bitmap);
+        heap_caps_free(settings_list_bitmap.data);
+        settings_list_bitmap = (lv_draw_buf_t){0};
+    }
     lv_obj_scroll_to_y(settings_container, 0, LV_ANIM_OFF);
+}
+
+static void settings_screen_unloaded_cb(lv_event_t *event)
+{
+    (void)event;
+    lv_anim_delete(settings_container, settings_page_anim_exec_cb);
+    lv_obj_set_style_translate_x(settings_container, 0, LV_PART_MAIN);
+    lv_obj_add_flag(overlay_container, LV_OBJ_FLAG_HIDDEN);
+    overlay_action = SETTINGS_ACTION_NONE;
+    settings_clear();
 }
 
 static lv_obj_t *settings_create_item(lv_obj_t *parent, const settings_item_t *item)
@@ -1337,16 +1369,121 @@ static void settings_begin_page(settings_page_t page)
     lv_obj_set_flex_flow(settings_container, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(settings_container, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_START);
-    lv_obj_set_style_pad_row(settings_container, 10, 0);
+    lv_obj_set_style_pad_row(settings_container, SETTINGS_ITEM_GAP, 0);
+}
+
+static void settings_bitmap_render_event_cb(lv_event_t *event)
+{
+    if (lv_screen_active() != screen) {
+        return;
+    }
+    if (lv_event_get_code(event) == LV_EVENT_RENDER_READY) {
+        ui_manager_end_cached_frame();
+        settings_scroll_pending = false;
+        return;
+    }
+    if (settings_list_image == NULL ||
+        (!settings_scroll_pending && !lv_obj_is_scrolling(settings_container)) ||
+        lv_obj_get_style_translate_x(settings_container, LV_PART_MAIN) != 0 ||
+        !lv_obj_has_flag(overlay_container, LV_OBJ_FLAG_HIDDEN) || !lv_obj_has_flag(osd_bg, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    const uint32_t count = lv_obj_get_child_count(settings_cached_list);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (lv_obj_has_state(lv_obj_get_child(settings_cached_list, (int32_t)i), LV_STATE_PRESSED)) {
+            return;
+        }
+    }
+    ui_manager_begin_cached_frame(settings_list_image, &settings_list_bitmap, settings_container);
+}
+
+static void settings_cache_main_list(lv_obj_t *list, size_t count, uint32_t height)
+{
+    const uint32_t width = SETTINGS_CONTAINER_WIDTH;
+    const uint32_t stride = lv_draw_buf_width_to_stride(width, LV_COLOR_FORMAT_RGB565);
+    const uint32_t bytes = stride * height;
+    const int64_t start_us = esp_timer_get_time();
+    void *pixels = heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (pixels == NULL ||
+        lv_draw_buf_init(&settings_list_bitmap, width, height, LV_COLOR_FORMAT_RGB565,
+                         stride, pixels, bytes) != LV_RESULT_OK ||
+        lv_snapshot_take_to_draw_buf(list, LV_COLOR_FORMAT_RGB565, &settings_list_bitmap) != LV_RESULT_OK) {
+        heap_caps_free(pixels);
+        settings_list_bitmap = (lv_draw_buf_t){0};
+        return;
+    }
+
+    lv_obj_t *image = lv_image_create(settings_container);
+    lv_obj_add_flag(image, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_remove_flag(image, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_image_set_src(image, &settings_list_bitmap);
+    if (lv_image_get_src(image) != &settings_list_bitmap) {
+        lv_obj_delete(image);
+        lv_image_cache_drop(&settings_list_bitmap);
+        heap_caps_free(pixels);
+        settings_list_bitmap = (lv_draw_buf_t){0};
+        return;
+    }
+    lv_obj_align(image, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_move_to_index(image, 0);
+    lv_obj_add_event_cb(image, ui_manager_skip_cached_strip, LV_EVENT_DRAW_MAIN | LV_EVENT_PREPROCESS, NULL);
+    settings_list_image = image;
+    settings_cached_list = list;
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, LV_PART_MAIN);
+    for (size_t i = 0; i < count; ++i) {
+        lv_obj_t *button = lv_obj_get_child(list, (int32_t)i);
+        lv_obj_set_style_opa_layered(button, LV_OPA_TRANSP, LV_PART_MAIN);
+        lv_obj_set_style_opa_layered(button, LV_OPA_COVER, LV_STATE_PRESSED);
+    }
+    ESP_LOGI("display_perf", "Settings list cache: rows=%u psram_bytes=%lu build_us=%lu",
+             (unsigned int)count, (unsigned long)bytes, (unsigned long)(esp_timer_get_time() - start_us));
+}
+
+static void settings_cache_idle_cb(lv_timer_t *timer)
+{
+    if (lv_screen_active() != screen || lv_obj_is_scrolling(settings_container)) {
+        return;
+    }
+    lv_obj_t *list = lv_timer_get_user_data(timer);
+    lv_timer_delete(timer);
+    settings_cache_timer = NULL;
+    lv_obj_update_layout(list);
+    settings_cache_main_list(list, lv_obj_get_child_count(list), (uint32_t)lv_obj_get_height(list));
+}
+
+static void settings_cache_scroll_cb(lv_event_t *event)
+{
+    (void)event;
+    settings_scroll_pending = true;
+    if (settings_cache_timer != NULL) {
+        lv_timer_reset(settings_cache_timer);
+    }
 }
 
 static void settings_show_items(settings_page_t page, const settings_item_t *items, size_t count)
 {
     settings_begin_page(page);
+    lv_obj_t *parent = settings_container;
+    uint32_t list_height = 0;
+    if (page == SETTINGS_MAIN && settings_active && count > 0) {
+        list_height = count * SETTINGS_ITEM_HEIGHT + (count - 1) * SETTINGS_ITEM_GAP;
+        parent = lv_obj_create(settings_container);
+        lv_obj_remove_style_all(parent);
+        lv_obj_set_size(parent, SETTINGS_CONTAINER_WIDTH, list_height);
+        lv_obj_remove_flag(parent, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_color(parent, lv_color_black(), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(parent, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_flex_flow(parent, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(parent, SETTINGS_ITEM_GAP, 0);
+    }
     for (size_t i = 0; i < count; ++i) {
-        (void)settings_create_item(settings_container, &items[i]);
+        (void)settings_create_item(parent, &items[i]);
     }
     settings_animate_container();
+    if (list_height > 0) {
+        // Show live rows first. Generate the bitmap after navigation/scroll settles.
+        settings_cache_timer = lv_timer_create(settings_cache_idle_cb, SETTINGS_CACHE_IDLE_MS, parent);
+    }
 }
 
 static void settings_open_page(lv_event_t *event)
@@ -2102,7 +2239,6 @@ static void settings_update_about_values(void)
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-static bool settings_active = false;
 static bool settings_wifi_events_subscribed = false;
 static bool settings_weather_events_subscribed = false;
 static bool text_input_is_ble_name = false;
@@ -2700,19 +2836,31 @@ static void settings_show_about(void)
     settings_show_items(SETTINGS_ABOUT, items, sizeof(items) / sizeof(items[0]));
 }
 
+static bool settings_back_with_lock(void)
+{
+    if (!lv_obj_has_flag(overlay_container, LV_OBJ_FLAG_HIDDEN)) {
+        overlay_close_cb(NULL);
+    } else if (current_page != SETTINGS_MAIN) {
+        settings_show_main();
+    } else {
+        return false;
+    }
+
+    lv_anim_delete(settings_container, settings_page_anim_exec_cb);
+    lv_obj_set_style_translate_x(settings_container, 0, LV_PART_MAIN);
+    return true;
+}
+
 static void settings_back_event(lv_event_t *event)
 {
     (void)event;
     ui_sound_try_play_tap();
-    if (current_page == SETTINGS_MAIN) {
+    if (!settings_back_with_lock()) {
         esp_err_t err = app_manager_back();
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Back stack empty");
         }
-        return;
     }
-
-    settings_show_main();
 }
 
 static esp_err_t settings_init(void)
@@ -2728,6 +2876,13 @@ static esp_err_t settings_init(void)
     }
 
     settings_create_header();
+    lv_obj_add_event_cb(settings_container, ui_manager_clamp_vertical_scroll, LV_EVENT_SCROLL | LV_EVENT_PREPROCESS, NULL);
+    lv_display_t *display = lv_obj_get_display(screen);
+    lv_display_add_event_cb(display, settings_bitmap_render_event_cb, LV_EVENT_RENDER_START, NULL);
+    lv_display_add_event_cb(display, settings_bitmap_render_event_cb, LV_EVENT_RENDER_READY, NULL);
+    lv_obj_add_event_cb(settings_container, settings_cache_scroll_cb, LV_EVENT_SCROLL, NULL);
+    lv_obj_add_event_cb(settings_container, ui_manager_skip_cached_strip, LV_EVENT_DRAW_MAIN | LV_EVENT_PREPROCESS, NULL);
+    lv_obj_add_event_cb(screen, settings_screen_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
     lv_obj_add_event_cb(back_button, settings_back_event, LV_EVENT_CLICKED, NULL);
 
     // Overlay container for slider/roller (full screen, hidden by default)
@@ -2804,15 +2959,11 @@ const app_t *settings_app_descriptor(void)
 
 bool settings_app_handle_back(void)
 {
-    if (current_page != SETTINGS_MAIN) {
-        if (ui_manager_lock(500)) {
-            settings_show_main();
-            ui_manager_unlock();
-        }
+    if (!ui_manager_lock(500)) {
+        ESP_LOGW(TAG, "BOOT Back could not acquire the display lock");
         return true;
     }
-    settings_active = false;
-    settings_unsubscribe_wifi_events();
-    settings_unsubscribe_weather_events();
-    return false;
+    const bool handled = lv_screen_active() == screen && settings_back_with_lock();
+    ui_manager_unlock();
+    return handled;
 }

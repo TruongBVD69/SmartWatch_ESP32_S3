@@ -49,7 +49,12 @@ void app_main(void)
             ESP_LOGW(TAG, "Failed to re-add main task to WDT: %s", esp_err_to_name(wdt_err));
         }
     }
-    if (err == ESP_OK) return;
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Startup complete. Keeping display performance logs, warnings and errors.");
+        esp_log_level_set("*", ESP_LOG_WARN);
+        esp_log_level_set("display_perf", ESP_LOG_INFO);
+        return;
+    }
 
     ESP_LOGE(TAG, "Startup failed: %s; restarting in 5 seconds", esp_err_to_name(err));
     vTaskDelay(pdMS_TO_TICKS(5000));

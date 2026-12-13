@@ -38,7 +38,9 @@ static void route_input(const platform_input_event_t *input)
                 if (settings_app_handle_back()) {
                     return; // consumed
                 }
-            } else if (app_manager_current() != NULL && app_manager_current()->id == APP_ID_VIDEOPLAYER) {
+            } else if (app_manager_current() != NULL &&
+                       (app_manager_current()->id == APP_ID_VIDEOPLAYER ||
+                        app_manager_current()->id == APP_ID_YOUTUBE)) {
                 extern bool videoplayer_app_handle_back(void);
                 if (videoplayer_app_handle_back()) {
                     return; // consumed
