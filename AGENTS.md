@@ -85,6 +85,8 @@ and pixel workload on the watch.
   Keep the PCM timeline continuous when the relay omits JPEG frames to fit the
   streaming bandwidth budget.
   Keep the YouTube Data API key on the relay.
+  The default relay URL is `https://www.truongbvd-embedded.io.vn`. Configure
+  the relay token in the local `sdkconfig` and keep it out of version control.
 - Never disable HTTPS certificate or hostname verification to make networking
   appear to work.
 - Preserve unrelated changes in the working tree. This project is commonly dirty
